@@ -41,6 +41,7 @@ from src import console_output
 from src.distributed_execution import (
     DistributedManifestMismatch,
     validate_manifest_compatibility,
+    worker_directory_name,
 )
 from src.distributed_code_compatibility import (
     accept_worker_code_change,
@@ -211,6 +212,16 @@ def _get_distributed_worker_root(config: dict, *, create: bool) -> Path:
     worker_root = Path(configured_root).expanduser().resolve()
     if worker_root == Path(worker_root.anchor):
         raise ValueError("_DISTRIBUTED_WORKER_ROOT cannot be a filesystem root.")
+    # The Hub prefix comes from DISTRIBUTED_WORKER_ID and the files from this
+    # folder: they must name the same worker, or one worker's results would
+    # overwrite another's shard.
+    _, worker_id, _ = _validate_distributed_identity(config)
+    if worker_root.name != worker_directory_name(worker_id):
+        raise DistributedSyncError(
+            f"_DISTRIBUTED_WORKER_ROOT {worker_root} is not the folder of DISTRIBUTED_WORKER_ID="
+            f"{worker_id} ({worker_directory_name(worker_id)}); run configure_worker_paths(CONFIG) "
+            "after changing the worker id."
+        )
     if worker_root.exists() and not worker_root.is_dir():
         raise ValueError("_DISTRIBUTED_WORKER_ROOT must refer to a directory.")
     if create:
@@ -714,60 +725,140 @@ def _initialize_distributed_workspace(config: dict, *, expected_manifest: Option
         ) from exc
 
 
-def download_distributed_run_for_merge(config: dict) -> str:
-    """Download the immutable manifest and every worker shard for finalization.
+def _distributed_run_paths(config: dict) -> Tuple[Path, PurePosixPath]:
+    run_id, _, _ = _validate_distributed_identity(config)
+    base_output = Path(config["BASE_OUTPUT_DIR"]).expanduser().resolve()
+    return base_output / "distributed_runs" / run_id, PurePosixPath("distributed_runs", run_id)
 
-    This is a one-time coordinator action after workers finish; normal workers
-    never call it and therefore never read another worker's checkpoint.
+
+def _download_into_run_root(
+    config: dict,
+    patterns: List[str],
+    *,
+    ignore: Optional[List[str]] = None,
+    description: str,
+) -> List[str]:
+    """Download run-relative files straight into the local run root.
+
+    The staging folder sits inside the run root (same disk), and each file is
+    moved, not copied, into place, so no download is ever on disk twice.
+    Returns the run-relative POSIX paths that arrived.
     """
     if not _distributed_execution_enabled(config):
         raise ValueError("Distributed merge download requires distributed execution mode.")
-    run_id, _, _ = _validate_distributed_identity(config)
+    run_root, remote_root = _distributed_run_paths(config)
     hf_token, repo_id = _distributed_repo_id(config)
     revision = _get_distributed_revision(config)
-    base_output = Path(config["BASE_OUTPUT_DIR"]).expanduser().resolve()
-    run_root = base_output / "distributed_runs" / run_id
-    remote_root = PurePosixPath("distributed_runs", run_id)
-    allow_patterns = [
-        str(remote_root / "manifest.json"),
-        str(remote_root / "workers" / "**"),
-        str(remote_root / "merged" / "**"),
-    ]
+    run_root.mkdir(parents=True, exist_ok=True)
+    arrived: List[str] = []
     try:
-        with tempfile.TemporaryDirectory(prefix="distributed-merge-download-") as staging_dir:
-            staging_root = Path(staging_dir)
+        staging_root = Path(tempfile.mkdtemp(prefix=".finalizer-download-", dir=str(run_root)))
+        try:
             snapshot_download(
                 repo_id=repo_id,
                 repo_type="dataset",
                 local_dir=str(staging_root),
                 token=hf_token,
                 revision=revision,
-                allow_patterns=allow_patterns,
+                allow_patterns=[str(remote_root / pattern) for pattern in patterns],
+                ignore_patterns=[str(remote_root / pattern) for pattern in (ignore or [])] or None,
             )
             staged_run = staging_root.joinpath(*remote_root.parts)
-            if not (staged_run / "manifest.json").is_file():
-                raise DistributedSyncError(
-                    f"Distributed manifest is missing for run {run_id} at {repo_id}@{revision}."
-                )
-            for source in sorted(staged_run.rglob("*")):
-                if not source.is_file() or source.is_symlink():
-                    continue
-                relative = source.relative_to(staged_run)
-                destination = (run_root / relative).resolve()
-                try:
-                    destination.relative_to(run_root)
-                except ValueError as exc:
-                    raise DistributedSyncError(
-                        f"Merge download escaped the local run root: {relative}"
-                    ) from exc
-                _atomic_copy(source, destination)
-        return str(run_root)
+            if staged_run.is_dir():
+                for source in sorted(staged_run.rglob("*")):
+                    if not source.is_file() or source.is_symlink():
+                        continue
+                    relative = source.relative_to(staged_run)
+                    destination = (run_root / relative).resolve()
+                    try:
+                        destination.relative_to(run_root)
+                    except ValueError as exc:
+                        raise DistributedSyncError(
+                            f"Merge download escaped the local run root: {relative}"
+                        ) from exc
+                    _atomic_move(source, destination)
+                    arrived.append(relative.as_posix())
+        finally:
+            shutil.rmtree(staging_root, ignore_errors=True)
+        return arrived
     except Exception as exc:
         if isinstance(exc, DistributedSyncError):
             raise
         raise DistributedSyncError(
-            f"Failed to download distributed run {run_id} for merge."
+            f"Failed to download {description} of distributed run {run_root.name}."
         ) from exc
+
+
+def download_distributed_run_for_merge(config: dict) -> str:
+    """Download the run's small control files for finalization.
+
+    Only the immutable manifest, every worker's ``status.json`` and the
+    published ``merged/MERGE_COMPLETE.json`` (if any) are fetched here; worker
+    shards come one worker at a time through
+    :func:`download_distributed_worker_files` while the merge runs. Local
+    copies of these files are removed first, so the Hub copy always decides.
+    Normal workers never call this and never read another worker's checkpoint.
+    """
+    run_id, _, worker_count = _validate_distributed_identity(config)
+    run_root, _ = _distributed_run_paths(config)
+    status_files = [
+        f"workers/{worker_directory_name(worker_id)}/status.json"
+        for worker_id in range(worker_count)
+    ]
+    for relative in status_files + ["merged/MERGE_COMPLETE.json"]:
+        stale = run_root.joinpath(*PurePosixPath(relative).parts)
+        if stale.is_file():
+            stale.unlink()
+    _download_into_run_root(
+        config,
+        ["manifest.json", *status_files, "merged/MERGE_COMPLETE.json"],
+        description="the manifest and worker statuses",
+    )
+    if not (run_root / "manifest.json").is_file():
+        hf_token, repo_id = _distributed_repo_id(config)
+        raise DistributedSyncError(
+            f"Distributed manifest is missing for run {run_id} at "
+            f"{repo_id}@{_get_distributed_revision(config)}."
+        )
+    return str(run_root)
+
+
+def download_distributed_worker_files(config: dict, worker_id: int, relative_files: List[str]) -> List[str]:
+    """Download the listed worker-relative files of one worker for the merge.
+
+    Local copies are removed first, so a file missing on the Hub is reported
+    as missing by the merge instead of being read from a stale local copy.
+    """
+    run_root, _ = _distributed_run_paths(config)
+    prefix = PurePosixPath("workers", worker_directory_name(worker_id))
+    for relative in relative_files:
+        stale = run_root.joinpath(*(prefix / relative).parts)
+        if stale.is_file():
+            stale.unlink()
+    arrived = _download_into_run_root(
+        config,
+        [str(prefix / relative) for relative in relative_files],
+        description=f"worker {worker_id}'s results",
+    )
+    total = sum(
+        run_root.joinpath(*PurePosixPath(path).parts).stat().st_size for path in arrived
+    )
+    print(f"Finalizer: downloaded worker {worker_id} ({len(arrived)} files, {total / 2**20:.1f} MiB).")
+    return arrived
+
+
+def download_distributed_merged_results(config: dict, skip: Optional[List[str]] = None) -> List[str]:
+    """Download the published ``merged/`` folder, except the merged-relative ``skip`` paths.
+
+    With a fresh local merge, ``skip`` names its outputs, so only Layer-2 /
+    Phase-2 progress files from an earlier finalizer session arrive.
+    """
+    return _download_into_run_root(
+        config,
+        ["merged/**"],
+        ignore=[f"merged/{relative}" for relative in (skip or [])],
+        description="the merged results",
+    )
 
 
 def sync_distributed_merged_results(config: dict, merged_root) -> object:
@@ -1243,6 +1334,16 @@ def sync_workspace_to_hub(config: dict):
     # raises on failure. Existing callers therefore stop before another batch
     # whenever the current checkpoint could not be made remotely durable.
     if _distributed_execution_enabled(config):
+        if (
+            config.get("DISTRIBUTED_SEQUENTIAL_ALL_WORKERS")
+            and not config.get("_DISTRIBUTED_SEQUENTIAL_ACTIVE")
+        ):
+            # A call after the sequential loop (the notebook's final sync):
+            # every worker was uploaded and verified inside run_experiments,
+            # and its local copy is gone, so there is nothing left to sync.
+            print("Sequential distributed run: every worker was already uploaded and verified; "
+                  "nothing left to sync.")
+            return None
         return _sync_distributed_worker(config)
 
     if not config.get("PERSIST_RESULTS_ONLINE"):

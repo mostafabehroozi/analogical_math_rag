@@ -86,7 +86,13 @@ kept. Only then is the worker's local directory deleted and its memory freed
 (logs are not kept in RAM across experiments in this mode, and freed heap is
 returned to the OS), before the next worker is restored. A restore moves the
 downloaded shard into place instead of copying it, so a shard is never on disk
-twice. Each worker's end prints the free disk and the process's RAM. An `INCOMPLETE` worker (failed questions) is left for a
+twice. Each worker's end prints the free disk and the process's RAM.
+Log files the notebook opened inside a worker folder are moved to
+`distributed_runs/<run-id>/notebook_logs/` first, because worker folders get
+deleted. After the loop the notebook's own worker id and paths are back, and a
+final `sync_workspace_to_hub(CONFIG)` in the run cell does nothing: every
+worker was already uploaded and verified. A sync whose folder belongs to a
+different worker id than `DISTRIBUTED_WORKER_ID` is refused in every mode. An `INCOMPLETE` worker (failed questions) is left for a
 later run and the loop goes on; at the soft session limit no new worker starts.
 An error stops the loop and keeps the local files. Rerun the same notebook (same
 run id) after a Kaggle restart: completed workers are skipped and the first
@@ -183,6 +189,44 @@ legacy-compatible merged run log, sparse dataset outputs, and any
 `{metadata, queries}` Layer-1 cache in global numeric order, publishes them
 atomically, and runs configured Layer 2 or Core Simplification Phase 2 once
 against the merged artifacts.
+
+### Disk and RAM in the finalizer (Kaggle: ~19 GiB working disk, ~30 GB RAM)
+
+The finalizer never holds the whole run at once:
+
+1. **Cleanup first** (`DISTRIBUTED_FINALIZER_FREE_DISK`, default `True`).
+   Before anything is downloaded it deletes local copies it never reads: this
+   run's local `workers/` folders, the outputs of an earlier local merge,
+   leftover staging folders, and the local folders of other distributed runs.
+   All of them are on the Hub. Layer-2/Phase-2 progress under `merged/` is kept.
+2. **Small files only.** It downloads the manifest, each worker's `status.json`
+   and the published `MERGE_COMPLETE.json`. It does not download console logs,
+   answer banks, journals or an old merged run log.
+3. **Embeddings leave RAM.** After the manifest check (which needs only the
+   matrix's shape), the corpus embedding matrix in `exemplar_data` is replaced
+   by a shape-only stand-in. Layer 2 and Phase 2 read corpus questions and
+   solutions, never the matrix. With the cleanup on, a re-downloadable
+   embedding `.npy` is also deleted from disk. The repo notebook memory-maps the
+   `.npy` in finalizer mode and keeps no second reference. A hand-edited copy
+   should do the same: `np.load(path, mmap_mode="r")` and `del` its own
+   variable. The embedding model leaves the GPU when no Phase 2 is configured.
+4. **One worker at a time.** For each worker it downloads only the files the
+   merge reads (run logs, indexed outputs, Layer-1 caches). It validates them,
+   appends them to staging files, then deletes them before the next worker.
+   Peak RAM is about one worker file. Peak disk is the merged output plus one
+   worker shard. Staging files move into `merged/` only after every worker
+   passes, and `MERGE_COMPLETE.json` is still written last.
+5. **Restarts reuse the merge** (`DISTRIBUTED_FINALIZER_REUSE_MERGE`, default
+   `True`). The marker records every worker's `status.json` hash. A restarted
+   finalizer whose manifest and statuses are unchanged downloads `merged/` and
+   continues Layer 2 without re-merging. A re-run worker changes its status
+   hash, so the run is merged again. Set the switch to `False` to force a
+   re-merge.
+
+Each step prints a line like `BASE_OUTPUT_DIR holds X GiB, disk free ...,
+RAM used by this process ...`, so a Kaggle log shows where space went.
+The merged Layer-1 cache keeps queries in numeric order (0, 1, 2, ..., 10).
+Its parsed content is identical to before.
 
 Remote layout:
 

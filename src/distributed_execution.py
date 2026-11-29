@@ -1085,16 +1085,201 @@ def _indexed_output_entry_index(
         ) from exc
 
 
+MERGE_SCHEMA_VERSION = 2
+"""2: the marker records each worker's status hash (reuse check); outputs are streamed."""
+
+
+def release_freed_memory() -> None:
+    """Collect garbage and hand freed heap pages back to the OS.
+
+    glibc keeps the pages of a freed multi-GB JSON parse inside the process;
+    ``malloc_trim`` returns them (Linux/Kaggle only, a no-op elsewhere).
+    """
+    import ctypes
+    import gc
+
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+def _close_synced(handle: Any) -> None:
+    handle.flush()
+    os.fsync(handle.fileno())
+    handle.close()
+
+
+class _JsonArrayStream:
+    """Write a JSON list one item at a time.
+
+    The bytes equal ``_atomic_write_json(path, items)``, but only one item is
+    serialized at a time, so a merge never holds the merged list in memory.
+    """
+
+    def __init__(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        self.count = 0
+        self._handle = path.open("w", encoding="utf-8")
+        self._handle.write("[")
+
+    def add(self, value: Any) -> None:
+        text = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True)
+        self._handle.write(("," if self.count else "") + "\n  " + text.replace("\n", "\n  "))
+        self.count += 1
+
+    def close(self) -> None:
+        self._handle.write("\n]" if self.count else "]")
+        _close_synced(self._handle)
+
+    def abort(self) -> None:
+        if not self._handle.closed:
+            self._handle.close()
+
+
+class _Layer1CacheStream:
+    """Write a ``{"metadata": ..., "queries": {...}}`` cache one query at a time.
+
+    Same JSON as ``_atomic_write_json`` with ``indent=2, sort_keys=True``,
+    except that queries stay in numeric index order (0, 1, 2, ..., 10) instead
+    of string order (0, 1, 10, ..., 2); the parsed content is identical.
+    """
+
+    def __init__(self, path: Path, metadata_fields: Mapping[str, Any]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        self.count = 0
+        self._fields = dict(metadata_fields)
+        self._handle: Any = None
+
+    def start(self, worker_metadata: Mapping[str, Any]) -> None:
+        """Write the header from the first worker cache's metadata (once)."""
+        if self._handle is not None:
+            return
+        metadata = dict(worker_metadata)
+        metadata.update(self._fields)
+        text = json.dumps(metadata, ensure_ascii=False, indent=2, sort_keys=True)
+        self._handle = self.path.open("w", encoding="utf-8")
+        self._handle.write('{\n  "metadata": ' + text.replace("\n", "\n  ") + ',\n  "queries": {')
+
+    def add(self, key: str, state: Any) -> None:
+        text = json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True)
+        self._handle.write(
+            ("," if self.count else "") + "\n    " + json.dumps(key, ensure_ascii=False)
+            + ": " + text.replace("\n", "\n    ")
+        )
+        self.count += 1
+
+    def close(self) -> None:
+        self.start({})
+        self._handle.write(("\n  }" if self.count else "}") + "\n}")
+        _close_synced(self._handle)
+
+    def abort(self) -> None:
+        if self._handle is not None and not self._handle.closed:
+            self._handle.close()
+
+
+def _indexed_output_specs(experiment: Mapping[str, Any]) -> List[Tuple[str, List[str]]]:
+    name = experiment["experiment_name"]
+    specs = experiment.get("artifacts", {}).get("indexed_outputs", [])
+    if not isinstance(specs, list):
+        raise DistributedMergeError(f"Manifest indexed outputs for {name} are malformed.")
+    normalized: List[Tuple[str, List[str]]] = []
+    for spec in specs:
+        if not isinstance(spec, Mapping):
+            raise DistributedMergeError(f"Manifest indexed output for {name} is malformed.")
+        filename = _result_json_filename(spec.get("filename"), f"manifest artifact for {name}")
+        index_path = spec.get("index_path")
+        if (
+            not isinstance(index_path, list)
+            or not index_path
+            or any(not isinstance(key, str) or not key for key in index_path)
+        ):
+            raise DistributedMergeError(f"Manifest index path for {name}/{filename} is malformed.")
+        normalized.append((filename, index_path))
+    return normalized
+
+
+def merge_input_files(manifest: Mapping[str, Any]) -> List[str]:
+    """Worker-relative files the merge reads from every worker, besides ``status.json``.
+
+    Everything else in a worker folder (console logs, answer bank, journals)
+    is never read by the merge, so a finalizer downloads only these.
+    """
+    files: List[str] = []
+    for experiment in manifest["experiments"]:
+        name = experiment["experiment_name"]
+        files.append(f"results/{name}_run_log.json")
+        files.extend(f"results/{filename}" for filename, _ in _indexed_output_specs(experiment))
+        if experiment["config"].get("APPLY_LAYER1_BASE_EXECUTION", False):
+            files.append(f"results/{layer1_cache_filename(experiment)}")
+    return list(dict.fromkeys(files))
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def merge_marker_matches(run_root: os.PathLike[str] | str, marker: Any) -> bool:
+    """True when ``marker`` is a complete merge of exactly the local worker statuses.
+
+    A worker that was re-run after the merge rewrites its ``status.json``, so
+    its hash no longer matches and the run is merged again.
+    """
+    root = Path(run_root).resolve()
+    if not isinstance(marker, Mapping):
+        return False
+    try:
+        manifest = _load_json(root / "manifest.json")
+        validate_manifest_integrity(manifest)
+    except (OSError, ValueError, DistributedManifestMismatch):
+        return False
+    if (
+        marker.get("state") != "COMPLETE"
+        or marker.get("merge_schema") != MERGE_SCHEMA_VERSION
+        or marker.get("run_id") != manifest["run_id"]
+        or marker.get("manifest_sha256") != manifest["manifest_sha256"]
+    ):
+        return False
+    recorded = marker.get("worker_status_sha256")
+    if not isinstance(recorded, Mapping) or len(recorded) != int(manifest["worker_count"]):
+        return False
+    for worker_id in range(int(manifest["worker_count"])):
+        status_path = root / "workers" / worker_directory_name(worker_id) / "status.json"
+        if not status_path.is_file() or recorded.get(str(worker_id)) != _file_sha256(status_path):
+            return False
+    return True
+
+
 def merge_distributed_run(
     run_root: os.PathLike[str] | str,
     *,
     output_dir: Optional[os.PathLike[str] | str] = None,
+    fetch_worker: Optional[Any] = None,
+    release_worker: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Validate every shard, then publish legacy-compatible merged artifacts.
 
-    Validation finishes before the first merged file is written.  A
-    ``MERGE_COMPLETE.json`` marker is written last; consumers must require it.
+    Workers are processed one at a time: ``fetch_worker(worker_id, worker_root,
+    relative_files)`` may download a worker's files first and
+    ``release_worker(worker_id, worker_root)`` may delete them afterwards.
+    Each worker file is parsed, checked and appended to a staging file, then
+    dropped, so RAM holds one worker file at a time (not the whole run) and
+    disk holds the merged output plus one worker shard.
+
+    Nothing in the canonical merged directory changes before every shard has
+    passed validation; ``MERGE_COMPLETE.json`` is written last and consumers
+    must require it.
     """
+    import shutil
+
     root = Path(run_root).resolve()
     manifest_path = root / "manifest.json"
     if not manifest_path.exists():
@@ -1106,6 +1291,7 @@ def merge_distributed_run(
     destination = Path(output_dir).resolve() if output_dir else root / "merged"
 
     statuses: Dict[int, Mapping[str, Any]] = {}
+    status_hashes: Dict[str, str] = {}
     incomplete: List[str] = []
     for worker_id in range(worker_count):
         worker_root = root / "workers" / worker_directory_name(worker_id)
@@ -1115,6 +1301,7 @@ def merge_distributed_run(
             continue
         status = _load_json(status_path)
         statuses[worker_id] = status
+        status_hashes[str(worker_id)] = _file_sha256(status_path)
         if status.get("run_id") != manifest["run_id"]:
             incomplete.append(f"worker {worker_id}: run_id mismatch")
         elif status.get("worker_id") != worker_id or status.get("worker_count") != worker_count:
@@ -1132,186 +1319,211 @@ def merge_distributed_run(
             "Distributed run is not mergeable; " + "; ".join(incomplete)
         )
 
-    planned_outputs: Dict[Path, Any] = {}
-    duplicate_recoveries: Dict[str, int] = {}
+    # Every output is planned (and its spec validated) before any shard is read.
+    plans: List[Dict[str, Any]] = []
+    output_names: List[str] = []
     for experiment in manifest["experiments"]:
         name = experiment["experiment_name"]
-        merged_logs: Dict[int, Mapping[str, Any]] = {}
-        duplicate_count = 0
-        merged_cache_queries: Dict[str, Any] = {}
-        cache_metadata: Optional[Dict[str, Any]] = None
         require_layer1 = bool(experiment["config"].get("APPLY_LAYER1_BASE_EXECUTION", False))
-        indexed_output_specs = experiment.get("artifacts", {}).get(
-            "indexed_outputs", []
-        )
-        if not isinstance(indexed_output_specs, list):
-            raise DistributedMergeError(
-                f"Manifest indexed outputs for {name} are malformed."
-            )
-        merged_indexed_outputs: Dict[str, Dict[int, Mapping[str, Any]]] = {}
-        normalized_output_specs: List[Tuple[str, List[str]]] = []
-        for spec in indexed_output_specs:
-            if not isinstance(spec, Mapping):
+        specs = _indexed_output_specs(experiment)
+        names = [f"{name}_run_log.json"] + [filename for filename, _ in specs]
+        if require_layer1:
+            names.append(layer1_cache_filename(experiment))
+        for output_name in names:
+            if output_name in output_names:
                 raise DistributedMergeError(
-                    f"Manifest indexed output for {name} is malformed."
+                    f"Multiple experiments publish the same merged artifact: {output_name}."
                 )
-            filename = _result_json_filename(
-                spec.get("filename"), f"manifest artifact for {name}"
-            )
-            index_path = spec.get("index_path")
-            if (
-                not isinstance(index_path, list)
-                or not index_path
-                or any(not isinstance(key, str) or not key for key in index_path)
-            ):
-                raise DistributedMergeError(
-                    f"Manifest index path for {name}/{filename} is malformed."
+            output_names.append(output_name)
+        plans.append({
+            "experiment": experiment, "name": name, "require_layer1": require_layer1,
+            "specs": specs, "duplicates": 0,
+        })
+    input_files = merge_input_files(manifest)
+
+    staging = destination.parent / f".{destination.name}.staging"
+    if staging.exists():
+        shutil.rmtree(staging)
+    streams: List[Any] = []
+    merged_at = _utc_now()
+    try:
+        for plan in plans:
+            name = plan["name"]
+            plan["run_log"] = _JsonArrayStream(staging / "results" / f"{name}_run_log.json")
+            streams.append(plan["run_log"])
+            plan["indexed"] = {}
+            plan["last_indexed"] = {}
+            for filename, _ in plan["specs"]:
+                plan["indexed"][filename] = _JsonArrayStream(staging / "results" / filename)
+                plan["last_indexed"][filename] = -1
+                streams.append(plan["indexed"][filename])
+            plan["cache"] = None
+            if plan["require_layer1"]:
+                plan["cache"] = _Layer1CacheStream(
+                    staging / "results" / layer1_cache_filename(plan["experiment"]),
+                    {
+                        "experiment_name": name,
+                        "total_queries": total_questions,
+                        "completed_queries": list(range(total_questions)),
+                        "queries_in_progress": [],
+                        "distributed_run_id": manifest["run_id"],
+                        "distributed_manifest_sha256": manifest["manifest_sha256"],
+                        "distributed_worker_count": worker_count,
+                        "merged_at": merged_at,
+                    },
                 )
-            normalized_output_specs.append((filename, index_path))
-            merged_indexed_outputs[filename] = {}
+                streams.append(plan["cache"])
 
         for worker_id in range(worker_count):
-            worker_results = root / "workers" / worker_directory_name(worker_id) / "results"
-            log_path = worker_results / f"{name}_run_log.json"
-            if not log_path.exists():
-                raise DistributedMergeError(f"Worker {worker_id} is missing run log for {name}.")
-            logs = _load_json(log_path)
-            if not isinstance(logs, list):
-                raise DistributedMergeError(f"Worker {worker_id} run log for {name} is not a list.")
-            try:
-                validated_logs = validate_worker_run_logs(
-                    logs, manifest, worker_id, allow_identical_duplicates=True
-                )
-                duplicate_count += len(logs) - len(validated_logs)
-            except DistributedExecutionError as exc:
-                raise DistributedMergeError(str(exc)) from exc
+            worker_root = root / "workers" / worker_directory_name(worker_id)
+            if fetch_worker is not None:
+                fetch_worker(worker_id, worker_root, list(input_files))
+            worker_results = worker_root / "results"
             expected_worker_indices = set(assigned_indices(total_questions, worker_id, worker_count))
-            if set(validated_logs) != expected_worker_indices:
-                missing = sorted(expected_worker_indices - set(validated_logs))
-                raise DistributedMergeError(
-                    f"Worker {worker_id} run log for {name} is missing indices: {missing[:20]}"
-                )
-            for index, log in validated_logs.items():
-                if not run_log_successful(log, require_layer1=require_layer1):
-                    raise DistributedMergeError(
-                        f"Worker {worker_id} has a non-successful result for {name}, index {index}."
+            for plan in plans:
+                name = plan["name"]
+                log_path = worker_results / f"{name}_run_log.json"
+                if not log_path.exists():
+                    raise DistributedMergeError(f"Worker {worker_id} is missing run log for {name}.")
+                logs = _load_json(log_path)
+                if not isinstance(logs, list):
+                    raise DistributedMergeError(f"Worker {worker_id} run log for {name} is not a list.")
+                try:
+                    validated_logs = validate_worker_run_logs(
+                        logs, manifest, worker_id, allow_identical_duplicates=True
                     )
-                if index in merged_logs:
-                    if _canonical_json(merged_logs[index]) != _canonical_json(log):
-                        raise DistributedMergeError(f"Conflicting duplicate global index {index} for {name}.")
-                    duplicate_count += 1
-                else:
-                    merged_logs[index] = log
+                except DistributedExecutionError as exc:
+                    raise DistributedMergeError(str(exc)) from exc
+                plan["duplicates"] += len(logs) - len(validated_logs)
+                del logs
+                if set(validated_logs) != expected_worker_indices:
+                    missing = sorted(expected_worker_indices - set(validated_logs))
+                    raise DistributedMergeError(
+                        f"Worker {worker_id} run log for {name} is missing indices: {missing[:20]}"
+                    )
+                for index in sorted(validated_logs):
+                    if not run_log_successful(validated_logs[index], require_layer1=plan["require_layer1"]):
+                        raise DistributedMergeError(
+                            f"Worker {worker_id} has a non-successful result for {name}, index {index}."
+                        )
+                # Assignment is contiguous by worker id, so appending each
+                # worker's sorted entries yields global numeric order.
+                for index in sorted(validated_logs):
+                    plan["run_log"].add(validated_logs[index])
+                del validated_logs
 
-            for filename, index_path in normalized_output_specs:
-                artifact_path = worker_results / filename
-                if not artifact_path.exists():
-                    if expected_worker_indices:
-                        raise DistributedMergeError(
-                            f"Worker {worker_id} is missing indexed output for "
-                            f"{name}: {filename}"
-                        )
-                    entries = []
-                else:
-                    entries = _load_json(artifact_path)
-                if not isinstance(entries, list):
-                    raise DistributedMergeError(
-                        f"Worker {worker_id} indexed output {filename} is not a list."
-                    )
-                output_by_index = merged_indexed_outputs[filename]
-                for entry in entries:
-                    if not isinstance(entry, Mapping):
-                        raise DistributedMergeError(
-                            f"Worker {worker_id} indexed output {filename} contains "
-                            "a non-object entry."
-                        )
-                    index = _indexed_output_entry_index(entry, index_path, filename)
-                    if index not in expected_worker_indices:
-                        raise DistributedMergeError(
-                            f"Worker {worker_id} indexed output {filename} contains "
-                            f"unassigned index {index}."
-                        )
-                    if index in output_by_index:
-                        if _canonical_json(output_by_index[index]) != _canonical_json(entry):
+                for filename, index_path in plan["specs"]:
+                    artifact_path = worker_results / filename
+                    if not artifact_path.exists():
+                        if expected_worker_indices:
                             raise DistributedMergeError(
-                                f"Conflicting indexed-output duplicate {index} in {filename}."
+                                f"Worker {worker_id} is missing indexed output for "
+                                f"{name}: {filename}"
                             )
-                        duplicate_count += 1
+                        entries = []
                     else:
-                        output_by_index[index] = entry
+                        entries = _load_json(artifact_path)
+                    if not isinstance(entries, list):
+                        raise DistributedMergeError(
+                            f"Worker {worker_id} indexed output {filename} is not a list."
+                        )
+                    output_by_index: Dict[int, Mapping[str, Any]] = {}
+                    for entry in entries:
+                        if not isinstance(entry, Mapping):
+                            raise DistributedMergeError(
+                                f"Worker {worker_id} indexed output {filename} contains "
+                                "a non-object entry."
+                            )
+                        index = _indexed_output_entry_index(entry, index_path, filename)
+                        if index not in expected_worker_indices:
+                            raise DistributedMergeError(
+                                f"Worker {worker_id} indexed output {filename} contains "
+                                f"unassigned index {index}."
+                            )
+                        if index in output_by_index:
+                            if _canonical_json(output_by_index[index]) != _canonical_json(entry):
+                                raise DistributedMergeError(
+                                    f"Conflicting indexed-output duplicate {index} in {filename}."
+                                )
+                            plan["duplicates"] += 1
+                        else:
+                            output_by_index[index] = entry
+                    del entries
+                    for index in sorted(output_by_index):
+                        if index <= plan["last_indexed"][filename]:
+                            raise DistributedMergeError(
+                                f"Indexed output {filename} is out of global order at {index}."
+                            )
+                        plan["indexed"][filename].add(output_by_index[index])
+                        plan["last_indexed"][filename] = index
+                    del output_by_index
 
-            if require_layer1:
-                cache_path = worker_results / layer1_cache_filename(experiment)
-                if not expected_worker_indices and not cache_path.exists():
-                    continue
-                if not cache_path.exists():
-                    raise DistributedMergeError(
-                        f"Worker {worker_id} is missing Layer-1 cache for {name}: {cache_path.name}"
+                if plan["require_layer1"]:
+                    cache_path = worker_results / layer1_cache_filename(plan["experiment"])
+                    if not expected_worker_indices and not cache_path.exists():
+                        continue
+                    if not cache_path.exists():
+                        raise DistributedMergeError(
+                            f"Worker {worker_id} is missing Layer-1 cache for {name}: {cache_path.name}"
+                        )
+                    cache = _load_json(cache_path)
+                    normalized_queries = validate_worker_layer1_cache(
+                        cache, manifest, worker_id, require_complete=True
                     )
-                cache = _load_json(cache_path)
-                normalized_queries = validate_worker_layer1_cache(
-                    cache, manifest, worker_id, require_complete=True
-                )
-                if cache_metadata is None:
-                    cache_metadata = dict(cache["metadata"])
-                for key, state in normalized_queries.items():
-                    if key in merged_cache_queries and _canonical_json(merged_cache_queries[key]) != _canonical_json(state):
-                        raise DistributedMergeError(f"Conflicting Layer-1 duplicate index {key} for {name}.")
-                    merged_cache_queries[key] = state
+                    plan["cache"].start(cache["metadata"])
+                    del cache
+                    for key in sorted(normalized_queries, key=int):
+                        plan["cache"].add(key, normalized_queries[key])
+                    del normalized_queries
+            if release_worker is not None:
+                release_worker(worker_id, worker_root)
+            release_freed_memory()
 
-        if set(merged_logs) != set(range(total_questions)):
-            raise DistributedMergeError(f"Merged run log for {name} does not cover every global index.")
-        planned_outputs[destination / "results" / f"{name}_run_log.json"] = [
-            merged_logs[index] for index in range(total_questions)
-        ]
-        duplicate_recoveries[name] = duplicate_count
-
-        for filename, _index_path in normalized_output_specs:
-            output_path = destination / "results" / filename
-            if output_path in planned_outputs:
+        for stream in streams:
+            stream.close()
+        for plan in plans:
+            if plan["run_log"].count != total_questions:
                 raise DistributedMergeError(
-                    f"Multiple experiments publish the same merged artifact: {filename}."
+                    f"Merged run log for {plan['name']} does not cover every global index."
                 )
-            entries_by_index = merged_indexed_outputs[filename]
-            planned_outputs[output_path] = [
-                entries_by_index[index] for index in sorted(entries_by_index)
-            ]
+            if plan["cache"] is not None and plan["cache"].count != total_questions:
+                raise DistributedMergeError(
+                    f"Merged Layer-1 cache for {plan['name']} has a gap or extra index."
+                )
 
-        if require_layer1:
-            if set(map(int, merged_cache_queries)) != set(range(total_questions)):
-                raise DistributedMergeError(f"Merged Layer-1 cache for {name} has a gap or extra index.")
-            metadata = dict(cache_metadata or {})
-            metadata.update({
-                "experiment_name": name,
-                "total_queries": total_questions,
-                "completed_queries": list(range(total_questions)),
-                "queries_in_progress": [],
-                "distributed_run_id": manifest["run_id"],
-                "distributed_manifest_sha256": manifest["manifest_sha256"],
-                "distributed_worker_count": worker_count,
-                "merged_at": _utc_now(),
-            })
-            planned_outputs[destination / "results" / layer1_cache_filename(experiment)] = {
-                "metadata": metadata,
-                "queries": {
-                    str(index): merged_cache_queries[str(index)] for index in range(total_questions)
-                },
-            }
+        # Nothing above this line mutates the canonical merged directory.
+        # The old marker goes first, so a crash while publishing never leaves
+        # a marker beside a half-replaced set of outputs.
+        old_marker = destination / "MERGE_COMPLETE.json"
+        if old_marker.exists():
+            old_marker.unlink()
+        for output_name in output_names:
+            target = destination / "results" / output_name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(staging / "results" / output_name, target)
+    except BaseException:
+        for stream in streams:
+            try:
+                stream.abort()
+            except Exception:
+                pass
+        raise
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
-    # Nothing above this line mutates the canonical merged directory.
-    for path, payload in planned_outputs.items():
-        _atomic_write_json(path, payload)
     completion = {
         "schema_version": 1,
+        "merge_schema": MERGE_SCHEMA_VERSION,
         "state": "COMPLETE",
         "run_id": manifest["run_id"],
         "manifest_sha256": manifest["manifest_sha256"],
         "worker_count": worker_count,
         "question_count": total_questions,
         "experiments": [experiment["experiment_name"] for experiment in manifest["experiments"]],
-        "identical_duplicate_recoveries": duplicate_recoveries,
+        "identical_duplicate_recoveries": {plan["name"]: plan["duplicates"] for plan in plans},
+        "worker_status_sha256": status_hashes,
         "completed_at": _utc_now(),
-        "output_files": sorted(path.relative_to(destination).as_posix() for path in planned_outputs),
+        "output_files": sorted(f"results/{output_name}" for output_name in output_names),
     }
     marker = _atomic_write_json(destination / "MERGE_COMPLETE.json", completion)
     return {"manifest": manifest, "completion": completion, "marker_path": str(marker)}
@@ -1323,7 +1535,8 @@ __all__ = [
     "indexed_output_artifacts", "record_avalai_model_provenance", "record_worker_code_provenance",
     "DistributedMergeError", "api_deadline_due", "assigned_indices", "build_run_manifest",
     "configure_worker_paths", "distributed_enabled", "fingerprint_exemplar_data", "layer1_cache_filename",
-    "layer1_state_complete", "merge_distributed_run", "pending_indices_for_worker",
+    "layer1_state_complete", "merge_distributed_run", "merge_input_files",
+    "merge_marker_matches", "pending_indices_for_worker", "release_freed_memory",
     "remaining_api_seconds", "resolve_code_fingerprint", "run_log_successful",
     "sanitize_scientific_config", "start_worker_session", "stop_new_batches_due",
     "validate_distributed_config", "validate_experiment_name", "validate_manifest_compatibility", "validate_manifest_integrity",

@@ -86,6 +86,17 @@ CONFIG = {
     # WORKER_COUNT, with a distinct WORKER_ID in [0, WORKER_COUNT).
     "DISTRIBUTED_EXECUTION_ENABLED": False,
     "DISTRIBUTED_FINALIZER_MODE": False,
+    # Finalizer only (fits Kaggle's ~19 GiB working disk / ~30 GB RAM). True:
+    # before downloading, delete local copies it never reads (this run's local
+    # worker folders, an earlier local merge's outputs, other distributed runs'
+    # local folders - all on the Hub) and, after the manifest check, the
+    # re-downloadable corpus embedding .npy. Shards are always merged one
+    # worker at a time; the embedding matrix always leaves RAM.
+    "DISTRIBUTED_FINALIZER_FREE_DISK": True,
+    # Finalizer only. True: a restarted finalizer reuses the published merge
+    # when the manifest and every worker's status.json are unchanged, instead
+    # of downloading and merging every shard again. False forces a re-merge.
+    "DISTRIBUTED_FINALIZER_REUSE_MERGE": True,
     # AvalAI adaptation/solver/evaluator model names are runtime provenance and
     # may change during resume. Enable this legacy bridge only when applying the
     # compatibility patch to a pre-patch run whose code fingerprint also changed.

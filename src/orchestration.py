@@ -103,7 +103,9 @@ from src.corpus_filter import (
 )
 from src.hf_sync import (
     DistributedSyncError,
+    download_distributed_merged_results,
     download_distributed_run_for_merge,
+    download_distributed_worker_files,
     ensure_distributed_manifest,
     initialize_workspace,
     periodic_sync_check,
@@ -124,7 +126,10 @@ from src.distributed_execution import (
     indexed_output_artifacts,
     layer1_state_complete,
     merge_distributed_run,
+    merge_input_files,
+    merge_marker_matches,
     record_avalai_model_provenance,
+    release_freed_memory,
     record_worker_code_provenance,
     resolve_code_fingerprint,
     run_log_successful,
@@ -2089,6 +2094,49 @@ def _run_pipeline_items_in_batches(
     return [logs_by_index[index] for index in sorted(logs_by_index)] + unindexed_logs
 
 
+_WORKER_IDENTITY_KEYS = (
+    "DISTRIBUTED_WORKER_ID", "RESULTS_DIR", "LAYER1_CACHE_DIR", "LOGS_DIR", "OUTPUTS_DIR",
+    "_DISTRIBUTED_RUN_ROOT", "_DISTRIBUTED_WORKER_ROOT", "_DISTRIBUTED_MANIFEST_PATH",
+    "_DISTRIBUTED_WORKER_STATUS_PATH",
+)
+
+
+def _move_log_files_out_of_worker_folders(global_config: Dict[str, Any]) -> None:
+    """Point log files opened inside workers/worker-NNN/ to <run root>/notebook_logs/.
+
+    The notebook opens its log files after configure_worker_paths, i.e. inside
+    one worker's folder, and a sequential run deletes each finished worker's
+    folder. Writing on into a deleted file would use disk that nothing shows,
+    uploads or frees.
+    """
+    import logging as _logging
+    from pathlib import Path
+
+    run_root = Path(str(global_config.get("BASE_OUTPUT_DIR") or ".")).resolve() / "distributed_runs" / str(
+        global_config["DISTRIBUTED_RUN_ID"])
+    workers_root = str((run_root / "workers").resolve()) + os.sep
+    safe_dir = run_root / "notebook_logs"
+    loggers = [_logging.getLogger()] + [
+        item for item in _logging.Logger.manager.loggerDict.values() if isinstance(item, _logging.Logger)
+    ]
+    for one_logger in loggers:
+        for handler in list(one_logger.handlers):
+            if not isinstance(handler, _logging.FileHandler):
+                continue
+            if not os.path.realpath(handler.baseFilename).startswith(workers_root):
+                continue
+            safe_dir.mkdir(parents=True, exist_ok=True)
+            handler.acquire()
+            try:
+                if handler.stream:
+                    handler.stream.close()
+                handler.baseFilename = str(safe_dir / os.path.basename(handler.baseFilename))
+                handler.stream = handler._open()
+            finally:
+                handler.release()
+            print(f"Log file moved out of the worker folders: {handler.baseFilename}")
+
+
 class _DiscardedResults(dict):
     """run_experiments' result dict for one worker of a sequential run: stores nothing."""
 
@@ -2122,8 +2170,6 @@ def _release_worker_memory_and_disk(global_config: Dict[str, Any]) -> None:
     so deleting the local worker directory loses nothing; only the shared
     manifest stays on disk.
     """
-    import ctypes
-    import gc
     import shutil
 
     worker_root = global_config.get("_DISTRIBUTED_WORKER_ROOT")
@@ -2133,29 +2179,31 @@ def _release_worker_memory_and_disk(global_config: Dict[str, Any]) -> None:
             print(f"Removed the local copy of the finished worker: {worker_root}")
         except OSError as error:
             print(f"WARNING: could not fully remove {worker_root} (already on Hugging Face): {error}")
-    # Per-question embeddings of the finished worker's questions.
+    # Per-question embeddings of the finished worker's questions, and the
+    # answer bank loaded from its results folder (kept per path otherwise).
     from src import pipeline_steps
+    from src.answer_bank import forget_answer_bank
     pipeline_steps._QUERY_EMBEDDING_CACHE.clear()
+    forget_answer_bank(global_config)
     for key in (
         "_DISTRIBUTED_MANIFEST",
         "_DISTRIBUTED_ALLOWED_QUERY_INDICES",
         "_DISTRIBUTED_LAST_WORKER_STATE",
     ):
         global_config.pop(key, None)
-    gc.collect()
-    # glibc keeps freed heap pages of the big run-log JSON inside the process;
-    # malloc_trim hands them back to the OS (Linux/Kaggle only, no-op elsewhere).
-    try:
-        ctypes.CDLL("libc.so.6").malloc_trim(0)
-    except Exception:
-        pass
+    _release_process_memory()
+    print(f"Worker released: {_usage_line(global_config)}.")
+
+
+def _release_process_memory() -> None:
+    """gc + malloc_trim (freed JSON heap pages back to the OS) + empty CUDA cache."""
+    release_freed_memory()
     try:
         import torch
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
     except Exception:
         pass
-    print(f"Worker released: {_usage_line(global_config)}.")
 
 
 def _sequential_worker_ids(global_config: Dict[str, Any]) -> List[int]:
@@ -2209,8 +2257,13 @@ def _run_distributed_workers_sequentially(
     """
     worker_count = int(global_config["DISTRIBUTED_WORKER_COUNT"])
     worker_ids = _sequential_worker_ids(global_config)
-    original_worker_id = global_config.get("DISTRIBUTED_WORKER_ID")
+    # The worker id and its paths always change together; the notebook's own
+    # values come back afterwards (also after an error).
+    saved_identity = {
+        key: global_config[key] for key in _WORKER_IDENTITY_KEYS if key in global_config
+    }
     states: Dict[int, str] = {}
+    _move_log_files_out_of_worker_folders(global_config)
     print(
         f"Sequential distributed run: workers {worker_ids[0]}..{worker_ids[-1]} "
         f"(of 0..{worker_count - 1}) of {global_config.get('DISTRIBUTED_RUN_ID')} "
@@ -2258,7 +2311,11 @@ def _run_distributed_workers_sequentially(
                 break
     finally:
         global_config.pop("_DISTRIBUTED_SEQUENTIAL_ACTIVE", None)
-    global_config["DISTRIBUTED_WORKER_ID"] = original_worker_id
+        for key in _WORKER_IDENTITY_KEYS:
+            if key in saved_identity:
+                global_config[key] = saved_identity[key]
+            else:
+                global_config.pop(key, None)
     summary = ", ".join(f"worker {wid}={state}" for wid, state in sorted(states.items()))
     pending = [wid for wid in worker_ids if states.get(wid) != "COMPLETE"]
     print(f"Sequential distributed run finished: {summary or 'no worker ran'}.")
@@ -2908,6 +2965,172 @@ def run_experiments(
     return all_results
 
 
+class _ReleasedEmbeddings:
+    """Stands in for the corpus embedding matrix once the finalizer released it.
+
+    The finalizer reads the matrix only through the manifest's corpus
+    fingerprint, which uses its shape. Layer 2 and Core Simplification Phase 2
+    read corpus questions and solutions, never the matrix, so keeping several
+    GB of embeddings in RAM there buys nothing.
+    """
+
+    def __init__(self, shape: Any, dtype: Any = None) -> None:
+        self.shape = tuple(int(size) for size in shape)
+        self.dtype = dtype
+
+    def __len__(self) -> int:
+        return self.shape[0] if self.shape else 0
+
+    def __getitem__(self, _key: Any) -> Any:
+        raise RuntimeError(
+            "The corpus embedding matrix was released by finalize_distributed_experiments "
+            "(the finalizer needs only its shape). Reload the assets cell to use it again."
+        )
+
+    def __repr__(self) -> str:
+        return f"<released embeddings shape={self.shape}>"
+
+
+def _path_size(path: Any) -> int:
+    """Bytes under a file or directory (0 when it is gone)."""
+    from pathlib import Path
+
+    path = Path(path)
+    if path.is_file():
+        return path.stat().st_size
+    total = 0
+    for item in path.rglob("*") if path.is_dir() else ():
+        try:
+            if item.is_file() and not item.is_symlink():
+                total += item.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+def _finalizer_usage_line(global_config: Dict[str, Any]) -> str:
+    """Like _usage_line, plus what BASE_OUTPUT_DIR holds (Kaggle's working-disk quota)."""
+    used = _path_size(global_config.get("BASE_OUTPUT_DIR") or ".")
+    return f"BASE_OUTPUT_DIR holds {used / 1024 ** 3:.2f} GiB, {_usage_line(global_config)}"
+
+
+def _remove_for_finalizer(path: Any, reason: str) -> int:
+    import shutil
+    from pathlib import Path
+
+    path = Path(path)
+    size = _path_size(path)
+    try:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        elif path.exists() or path.is_symlink():
+            path.unlink()
+        else:
+            return 0
+    except OSError as error:
+        print(f"WARNING: finalizer could not remove {path}: {error}")
+        return 0
+    print(f"Finalizer freed {size / 1024 ** 2:.1f} MiB: {path} ({reason}).")
+    return size
+
+
+def _free_finalizer_disk(global_config: Dict[str, Any]) -> None:
+    """Delete local files the finalizer never reads, before it downloads anything.
+
+    The Hub copy decides everything in a finalizer, so these are only stale or
+    unrelated local copies: this run's worker folders (shards come back one
+    worker at a time during the merge), outputs of an earlier local merge
+    (re-merged or re-downloaded), leftover staging folders, and the local
+    folders of other distributed runs (each one lives on the Hub).
+    Layer-2/Phase-2 progress files under merged/ are kept.
+    """
+    from pathlib import Path
+
+    run_id = str(global_config["DISTRIBUTED_RUN_ID"])
+    runs_root = Path(str(global_config.get("BASE_OUTPUT_DIR") or ".")).resolve() / "distributed_runs"
+    run_root = runs_root / run_id
+    _move_log_files_out_of_worker_folders(global_config)
+    freed = 0
+    if (run_root / "workers").is_dir():
+        freed += _remove_for_finalizer(run_root / "workers", "local worker shards; the Hub copy is merged")
+    for staging in list(run_root.glob(".finalizer-download-*")) + list(run_root.glob(".merged.staging")):
+        freed += _remove_for_finalizer(staging, "staging left by an interrupted finalizer")
+    merged_root = run_root / "merged"
+    marker = load_json(str(merged_root / "MERGE_COMPLETE.json")) if (merged_root / "MERGE_COMPLETE.json").is_file() else None
+    if isinstance(marker, dict):
+        for relative in marker.get("output_files") or []:
+            target = (merged_root / str(relative)).resolve()
+            if merged_root.resolve() in target.parents and target.is_file():
+                freed += _remove_for_finalizer(target, "earlier merge output; re-merged or re-downloaded")
+        freed += _remove_for_finalizer(merged_root / "MERGE_COMPLETE.json", "earlier merge marker")
+    if runs_root.is_dir():
+        for other in sorted(runs_root.iterdir()):
+            if other.name == run_id or not other.is_dir():
+                continue
+            if (other / "manifest.json").is_file() or (other / "workers").is_dir():
+                freed += _remove_for_finalizer(other, "another distributed run; its data is on the Hub")
+    print(f"Finalizer disk cleanup freed {freed / 1024 ** 3:.2f} GiB; {_finalizer_usage_line(global_config)}.")
+
+
+def _release_finalizer_memory(
+    global_config: Dict[str, Any],
+    exemplar_data: Dict[str, Any],
+    embedding_model: Any,
+    *,
+    keep_embedding_model: bool,
+    free_disk: bool,
+) -> None:
+    """Drop what the finalizer no longer needs once the manifest was validated.
+
+    The corpus embedding matrix (only its shape was needed) is replaced in
+    place by a stand-in, and its re-downloadable .npy file is deleted; the
+    embedding model leaves the GPU when no Phase 2 will encode with it.
+    """
+    from pathlib import Path
+
+    embeddings = exemplar_data.get("embeddings") if isinstance(exemplar_data, dict) else None
+    shape = getattr(embeddings, "shape", None)
+    if shape is not None and not isinstance(embeddings, _ReleasedEmbeddings):
+        exemplar_data["embeddings"] = _ReleasedEmbeddings(shape, getattr(embeddings, "dtype", None))
+        size = getattr(embeddings, "nbytes", 0) or 0
+        del embeddings
+        print(f"Finalizer released the corpus embedding matrix from RAM ({size / 1024 ** 3:.2f} GiB, "
+              "shape kept for the manifest check). If the notebook still holds it in another "
+              "variable, `del` that variable too.")
+    if free_disk:
+        path = global_config.get("EMBEDDED_EXEMPLAR_CORPUS_QUESTIONS_PATH")
+        try:
+            from src.corpus_filter import embedding_preset
+            source = embedding_preset(global_config).get("embedding_source")
+        except Exception:
+            source = None
+        if path and os.path.isfile(path):
+            resolved = Path(path).resolve()
+            writable_roots = [
+                Path(str(global_config[key])).resolve()
+                for key in ("BASE_OUTPUT_DIR", "DATA_DIR", "EMBEDDINGS_DIR") if global_config.get(key)
+            ]
+            inside = any(root == resolved.parent or root in resolved.parents for root in writable_roots)
+            if source and inside:
+                _remove_for_finalizer(resolved, "corpus embeddings; downloaded again when needed")
+            else:
+                print(f"Finalizer kept the corpus embedding file {path} "
+                      f"({_path_size(path) / 1024 ** 3:.2f} GiB): it cannot be downloaded again automatically.")
+    if embedding_model is not None and not keep_embedding_model:
+        try:
+            embedding_model.to("cpu")
+            print("Finalizer moved the embedding model off the GPU (no Core Simplification Phase 2 to run).")
+        except Exception:
+            pass
+    try:
+        from src import pipeline_steps
+        pipeline_steps._QUERY_EMBEDDING_CACHE.clear()
+    except Exception:
+        pass
+    _release_process_memory()
+    print(f"Finalizer memory released: {_finalizer_usage_line(global_config)}.")
+
+
 def finalize_distributed_experiments(
     experiment_configs: List[Dict[str, Any]],
     global_config: Dict[str, Any],
@@ -2938,6 +3161,22 @@ def finalize_distributed_experiments(
         raise DistributedExecutionError(
             "Core Simplification Phase 2 finalization requires embedding_model."
         )
+    effective_configs = [
+        _merge_experiment_config(global_config, overrides) for overrides in experiment_configs
+    ]
+    needs_layer2 = run_layer2 and any(
+        config.get("APPLY_LAYER2_ANALYSIS", False) for config in effective_configs
+    )
+    needs_phase2 = run_layer2 and any(
+        config.get("APPLY_CORE_SIMP_PHASE2", False) for config in effective_configs
+    )
+    # Kaggle gives the finalizer ~19 GiB of working disk and ~30 GB of RAM, so
+    # it first deletes local copies it never reads, then downloads only small
+    # control files; worker shards arrive one worker at a time in the merge.
+    free_disk = bool(global_config.get("DISTRIBUTED_FINALIZER_FREE_DISK", True))
+    print(f"Finalizer starting: {_finalizer_usage_line(global_config)}.")
+    if free_disk:
+        _free_finalizer_disk(global_config)
     paths = configure_worker_paths(global_config)
     run_root = download_distributed_run_for_merge(global_config)
 
@@ -2975,14 +3214,67 @@ def finalize_distributed_experiments(
             expected_manifest["run_id"],
         )
     _announce_authorized_model_rotation(model_changes, context="finalizer")
+    # The corpus fingerprint above was the last use of the embedding matrix.
+    _release_finalizer_memory(
+        global_config, exemplar_data, embedding_model,
+        keep_embedding_model=needs_phase2, free_disk=free_disk,
+    )
 
     merged_root = os.path.join(run_root, "merged")
-    merge_result = merge_distributed_run(run_root, output_dir=merged_root)
-    sync_distributed_merged_results(global_config, merged_root)
+    marker_path = os.path.join(merged_root, "MERGE_COMPLETE.json")
+    published_marker = load_json(marker_path) if os.path.isfile(marker_path) else None
+    if global_config.get("DISTRIBUTED_FINALIZER_REUSE_MERGE", True) and merge_marker_matches(
+        run_root, published_marker
+    ):
+        # A restarted finalizer (Layer 2 runs for hours, Kaggle stops at 12 h)
+        # reuses the published merge of exactly these worker statuses instead
+        # of downloading and merging every shard again.
+        merge_result = {
+            "manifest": expected_manifest,
+            "completion": published_marker,
+            "marker_path": marker_path,
+            "reused": True,
+        }
+        print(
+            f"Reusing the published merge of run {expected_manifest['run_id']} "
+            "(same manifest and worker statuses); worker shards are not downloaded."
+        )
+        if needs_layer2 or needs_phase2:
+            download_distributed_merged_results(global_config)
+    else:
+        worker_files = merge_input_files(expected_manifest)
+
+        def fetch_worker(worker_id, _worker_root, relative_files):
+            download_distributed_worker_files(global_config, worker_id, relative_files)
+
+        def release_worker(worker_id, worker_root):
+            # Only the downloaded shard files go: the finalizer's own worker
+            # folder may hold files this session still writes to.
+            for relative in worker_files:
+                try:
+                    os.remove(os.path.join(str(worker_root), *relative.split("/")))
+                except FileNotFoundError:
+                    pass
+            print(f"Finalizer merged worker {worker_id}: {_finalizer_usage_line(global_config)}.")
+
+        merge_result = merge_distributed_run(
+            run_root, output_dir=merged_root,
+            fetch_worker=fetch_worker, release_worker=release_worker,
+        )
+        sync_distributed_merged_results(global_config, merged_root)
+        if needs_layer2 or needs_phase2:
+            # Layer-2/Phase-2 progress of an earlier finalizer session; the
+            # fresh merge outputs are not replaced by older published copies.
+            completion = merge_result.get("completion", {}) if isinstance(merge_result, dict) else {}
+            download_distributed_merged_results(
+                global_config,
+                skip=list(completion.get("output_files", [])) + ["MERGE_COMPLETE.json"],
+            )
+    _release_process_memory()
     print(
         f"Strict merge complete for run {expected_manifest['run_id']}: "
         f"{expected_manifest['question_count']} questions across "
-        f"{expected_manifest['worker_count']} workers."
+        f"{expected_manifest['worker_count']} workers; {_finalizer_usage_line(global_config)}."
     )
 
     layer2_results: Dict[str, Any] = {}
@@ -3079,6 +3371,9 @@ def finalize_distributed_experiments(
                     f"Could not save distributed Layer-2 status: {status_path}"
                 )
             layer2_status[experiment_name] = status_payload
+            # Layer 2 parses the whole merged Layer-1 cache; return those pages
+            # before the next experiment parses its own.
+            _release_process_memory()
 
         for overrides in experiment_configs:
             current_config = _merge_experiment_config(global_config, overrides)
