@@ -168,7 +168,15 @@ def retrieve(
         
         self_match_start_time = time.time()
 
-        if question_to_index_map is not None:
+        # Training targets (DUPLICATE_GUARD_*): "block" also hides reworded copies below;
+        # "keep" (a few percent on purpose) lifts the per-target copy blocks entirely.
+        duplicate_guard = getattr(question_to_index_map, "duplicate_guard", None)
+        guard_mode = duplicate_guard.mode_for(target_query) if duplicate_guard is not None else None
+        keep_duplicates = guard_mode == "keep"
+
+        if keep_duplicates:
+            print(f"{'  '*indent_level}Duplicate guard: copies of this target are allowed (keep share).")
+        elif question_to_index_map is not None:
             query_indices_in_corpus = question_to_index_map.get(target_query)
             if query_indices_in_corpus is not None:
                 # Legacy callers may supply a single index. New corpus maps
@@ -192,9 +200,14 @@ def retrieve(
         # every caller already passes (src/corpus_filter.ExemplarIndex).
         corpus_filter = getattr(question_to_index_map, "corpus_filter", None)
         if corpus_filter is not None and corpus_filter.settings.get("enabled"):
-            blocked = corpus_filter.apply(similarities, target_query)
+            blocked = corpus_filter.apply(similarities, None if keep_duplicates else target_query)
             print(f"{'  '*indent_level}Corpus filter: {blocked['hidden_rows']} hidden rows; "
                   f"{blocked['target_copies']} copies of the target blocked.")
+
+        guard_blocked = []
+        if guard_mode == "block":
+            guard_blocked = duplicate_guard.screen(similarities, target_query, exemplar_questions, top_k)
+            print(f"{'  '*indent_level}Duplicate guard: {len(guard_blocked)} near-copies of the target blocked.")
 
         k_retrieve_start_time = time.time()
         eligible_count = int(np.isfinite(similarities).sum())
@@ -242,6 +255,22 @@ def retrieve(
 
     logger.info(f"Successfully retrieved indices: {top_k_indices.tolist()}")
 
+    guard_report = None
+    if guard_mode is not None:
+        guard_report = {
+            "benchmark": duplicate_guard.benchmarks.get(target_query),
+            "mode": guard_mode,
+            "blocked": guard_blocked,
+            # Retrieved rows the guard judges to be copies (only possible in "keep" mode).
+            "retrieved_copies": duplicate_guard.annotate(
+                target_query, top_k_indices.tolist(), similarities, exemplar_questions),
+        }
+        local_trace.append(create_trace_entry(
+            step_name="retrieve", sub_step="duplicate_guard",
+            input_context={"target_query": target_query, "top_k": top_k},
+            output_result=guard_report,
+        ))
+
     # Log the retrieval result as a trace event
     local_trace.append(create_trace_entry(
         step_name="retrieve",
@@ -257,6 +286,7 @@ def retrieve(
         # ``relevant_similarities`` still follows the unsorted argpartition
         # slice and therefore cannot safely be zipped with ``top_k_indices``.
         "retrieved_similarity_scores": similarities[top_k_indices].tolist(),
+        "duplicate_guard": guard_report,
         "trace": local_trace
     }
 

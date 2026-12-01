@@ -40,6 +40,8 @@ def load_external_evaluation_benchmark(
         "BENCHMARK_MAX_QUESTIONS": None,
         "_TARGET_BENCHMARK_FOR_QUERY": name,
         "TARGET_BENCHMARK_BY_INDEX": [],
+        # The whole benchmark, and no Layer-1 target selection file is touched.
+        "BENCHMARK_SAMPLE": {}, "TARGET_SELECTION_PATH": None,
     })
     questions, ground_truths, _ = load_target_benchmarks(
         evaluator_config, {}, load_json_fn=lambda path: None,

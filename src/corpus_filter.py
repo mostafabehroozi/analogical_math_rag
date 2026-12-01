@@ -465,13 +465,19 @@ class ExemplarIndex(dict):
     """
 
     corpus_filter: Optional[CorpusFilter] = None
+    # src.duplicate_guard.DuplicateGuard for the loaded training targets (set by load_target_benchmarks).
+    duplicate_guard: Any = None
 
-    def __init__(self, *args: Any, corpus_filter: Optional[CorpusFilter] = None, **kwargs: Any):
+    def __init__(self, *args: Any, corpus_filter: Optional[CorpusFilter] = None, duplicate_guard: Any = None,
+                 **kwargs: Any):
         super().__init__(*args, **kwargs)
         self.corpus_filter = corpus_filter
+        self.duplicate_guard = duplicate_guard if duplicate_guard is not None else getattr(
+            args[0] if args else None, "duplicate_guard", None)
 
     def __reduce__(self):
-        return (self.__class__, (dict(self),), {"corpus_filter": self.corpus_filter})
+        return (self.__class__, (dict(self),),
+                {"corpus_filter": self.corpus_filter, "duplicate_guard": self.duplicate_guard})
 
 
 def build_question_index(questions: Iterable[Any], corpus_filter: Optional[CorpusFilter] = None) -> ExemplarIndex:

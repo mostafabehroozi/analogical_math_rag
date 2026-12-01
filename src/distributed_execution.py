@@ -60,6 +60,18 @@ ABSENT_WHEN_EMPTY_CONFIG_KEYS = frozenset({
     "LAYER1_GROUPING_TOP_N",
     "KAGGLE_REASONING_EFFORT_BY_MODEL",
 })
+# Target sampling and the duplicate guard (src/benchmark_data.py, src/duplicate_guard.py)
+# only change a run that samples a benchmark or targets a guarded training set. In
+# every other run they are left out, so manifests written before they existed match.
+TARGET_SELECTION_CONFIG_KEYS = frozenset({
+    "BENCHMARK_SAMPLE",
+    "BENCHMARK_SAMPLE_SEED",
+    "DUPLICATE_GUARD_ENABLED",
+    "DUPLICATE_GUARD_BENCHMARKS",
+    "DUPLICATE_GUARD_TEXT_THRESHOLD",
+    "DUPLICATE_GUARD_COSINE_THRESHOLDS",
+    "DUPLICATE_GUARD_KEEP_FRACTION",
+})
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _EXPERIMENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _WINDOWS_RESERVED_NAMES = {
@@ -315,10 +327,26 @@ def _is_runtime_or_secret_key(key: str) -> bool:
     return False
 
 
+def target_selection_settings_matter(config: Mapping[str, Any]) -> bool:
+    """Whether BENCHMARK_SAMPLE* / DUPLICATE_GUARD_* can change this run's targets or retrieval."""
+    from src.duplicate_guard import TRAINING_BENCHMARKS
+
+    if config.get("BENCHMARK_SAMPLE"):
+        return True
+    names = config.get("TARGET_BENCHMARKS") or [config.get("TARGET_BENCHMARK")]
+    guarded = config.get("DUPLICATE_GUARD_BENCHMARKS")
+    guarded = TRAINING_BENCHMARKS if guarded is None else guarded
+    if not isinstance(names, (list, tuple)) or not isinstance(guarded, (list, tuple)):
+        return True
+    guarded_names = {str(name).strip().lower() for name in guarded}
+    return any(str(name).strip().lower() in guarded_names for name in names if name)
+
+
 def sanitize_scientific_config(value: Any) -> Any:
     """Return canonical JSON-safe scientific settings for manifest hashing."""
     if isinstance(value, Mapping):
         is_experiment_config = any(str(key).startswith("API_PROVIDER_") for key in value)
+        selection_matters = target_selection_settings_matter(value)
         # A provider counts as used when a role selects it directly or
         # through a pool (API_PROVIDER_POOLS).
         uses_openrouter = config_uses_provider(value, "openrouter")
@@ -344,6 +372,7 @@ def sanitize_scientific_config(value: Any) -> Any:
             # another model also changes EMBEDDING_MODEL_PATH and the embedding shape.
             and not (str(key) == "EXEMPLAR_EMBEDDING_MODEL" and item == DEFAULT_EMBEDDING_MODEL)
             and not (str(key).startswith("CORPUS_FILTER_") and value.get("CORPUS_FILTER_ENABLED") is False)
+            and not (str(key) in TARGET_SELECTION_CONFIG_KEYS and not selection_matters)
         }
     if isinstance(value, (list, tuple)):
         return [sanitize_scientific_config(item) for item in value]

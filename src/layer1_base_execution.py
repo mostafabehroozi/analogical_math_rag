@@ -343,6 +343,8 @@ def _execute_retrieval(
         
         retrieved_indices = retrieval_result.get("retrieved_indices", [])
         retrieved_scores = retrieval_result.get("retrieved_similarity_scores", [])
+        guard_report = retrieval_result.get("duplicate_guard")
+        retrieved_copies = (guard_report or {}).get("retrieved_copies") or []
         
         # Collect the actual exemplar data for storage
         retrieval_data = []
@@ -353,11 +355,16 @@ def _execute_retrieval(
                 similarity_score = None
                 if idx_position < len(retrieved_scores):
                     similarity_score = float(retrieved_scores[idx_position])
-                retrieval_data.append({
+                entry = {
                     "corpus_index": int(idx),
                     "question": exemplar_questions[idx] if idx < len(exemplar_questions) else "",
                     "similarity_score": similarity_score
-                })
+                }
+                if guard_report is not None:
+                    # A copy of the target (only in the duplicate guard's "keep" share).
+                    entry["near_duplicate"] = (retrieved_copies[idx_position]
+                                               if idx_position < len(retrieved_copies) else None)
+                retrieval_data.append(entry)
         except Exception as e:
             logger.warning(f"Could not fully populate retrieval data: {e}")
         
@@ -365,6 +372,7 @@ def _execute_retrieval(
             "status": "SUCCESS",
             "retrieved_indices": retrieved_indices,
             "retrieval_data": retrieval_data,
+            "duplicate_guard": guard_report,
             "trace": retrieval_result.get("trace", [])
         }
     

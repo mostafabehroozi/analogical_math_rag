@@ -14,13 +14,42 @@ EMBEDDINGS_DIR = os.path.join(BASE_OUTPUT_DIR, "embeddings")
 RESULTS_DIR = os.path.join(BASE_OUTPUT_DIR, "results")
 
 CONFIG = {
-    #  Benchmark Selection 
-    # Options: "numina_hard", "math500", "gsm8k", "aime25", "aime26"
-    "TARGET_BENCHMARK": "numina_hard",  
+    #  Benchmark Selection
+    # Test sets: "numina_hard", "math500", "gsm8k", "aime25", "aime26".
+    # Layer-1 training sets: "gsm8k_train" (7,473), "math_train" (7,500), "aime22", "aime23",
+    # "aime24" (30 each). NuminaMath holds copies of all training sets; the duplicate guard
+    # below keeps a training question from retrieving its own copy.
+    "TARGET_BENCHMARK": "numina_hard",
     # Optional ordered combined selection. A non-empty list overrides the
     # scalar setting and intentionally ignores BENCHMARK_MAX_QUESTIONS.
     "TARGET_BENCHMARKS": [],
     "BENCHMARK_MAX_QUESTIONS": None, # Put a number like 10 here if you want to do a quick test
+    # How much of each benchmark to use, picked at random (default: all of it), e.g.
+    # {"gsm8k_train": 0.15, "math_train": 200, "numina_hard": "50%"}: a share in (0, 1],
+    # a count, a "15%" string or "all". The same settings always pick the same questions.
+    "BENCHMARK_SAMPLE": {},
+    "BENCHMARK_SAMPLE_SEED": 42,
+    # The picked questions (dataset row ids, question sha1s, and which ones may retrieve
+    # their copies) are written here; default <RESULTS_DIR>/target_selection.json.
+    "TARGET_SELECTION_PATH": None,  # Will be computed by rebuild_derived_paths()
+
+    # Duplicate guard (src/duplicate_guard.py): for the benchmarks listed (None = the five
+    # training sets above) a retrieved row must not be a reworded copy of the target question
+    # (word 1-2-gram binary cosine >= DUPLICATE_GUARD_TEXT_THRESHOLD; 0.55 is calibrated in
+    # reports/duplicate_guard_calibration.md). Copies with the same text key are already
+    # blocked by the corpus filter. Add test benchmarks here to guard them too (e.g. math500,
+    # which has ~25 visible copies of its own questions).
+    "DUPLICATE_GUARD_ENABLED": True,
+    "DUPLICATE_GUARD_BENCHMARKS": None,
+    "DUPLICATE_GUARD_TEXT_THRESHOLD": 0.55,
+    # Optional cosine rule. None (default) = off; "test_set_max" = the measured per-family
+    # thresholds (the highest top-1 cosine of GSM8K test / MATH500 / AIME 2025-26 once their
+    # copies are removed); or {"math": 0.99, "aime24": None} (benchmark or family name).
+    # Off by default: with Bert it caught no copy the text test missed.
+    "DUPLICATE_GUARD_COSINE_THRESHOLDS": None,
+    # This share of each guarded benchmark's questions keeps its copies retrievable, so
+    # later training also sees questions whose copy is in the pool (0 = guard every one).
+    "DUPLICATE_GUARD_KEEP_FRACTION": 0.03,
     # Execution Mode
     "OFFLINE_MODE": True,  # Set to False for Kaggle/online execution
     
@@ -617,6 +646,7 @@ def rebuild_derived_paths():
     CONFIG["ADVANCED_RAG_FULL_LOG_PATH"] = os.path.join(CONFIG["RESULTS_DIR"], "advanced_rag_pipeline_full_log.json")
     CONFIG["ADVANCED_RAG_EVALUATION_RESULTS_PATH"] = os.path.join(CONFIG["RESULTS_DIR"], "advanced_rag_evaluation_results.pkl")
     CONFIG["LAYER1_CACHE_DIR"] = CONFIG["RESULTS_DIR"]
+    CONFIG["TARGET_SELECTION_PATH"] = os.path.join(CONFIG["RESULTS_DIR"], "target_selection.json")
 
 
 # Initialize derived paths on module load.

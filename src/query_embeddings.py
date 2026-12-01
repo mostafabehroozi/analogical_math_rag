@@ -201,11 +201,11 @@ def benchmark_question_texts(names: List[str], *, hard_indices: Optional[List[in
                              corpus_questions: Optional[List[Any]] = None,
                              load_dataset_fn: Any = None) -> Dict[str, List[str]]:
     """The question texts of each benchmark, built by the same code as load_target_benchmarks."""
-    from src.benchmark_data import HUGGINGFACE_BENCHMARK_SPECS, load_huggingface_benchmark
+    from src.benchmark_data import EXTERNAL_BENCHMARK_SPECS, load_huggingface_benchmark
 
     out: Dict[str, List[str]] = {}
     for name in names:
-        if name in HUGGINGFACE_BENCHMARK_SPECS:
+        if name in EXTERNAL_BENCHMARK_SPECS:  # test and training splits (all questions, before sampling)
             out[name] = load_huggingface_benchmark(name, load_dataset_fn)[0]
         elif name == "numina_hard":
             if hard_indices is None or corpus_questions is None:
