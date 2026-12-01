@@ -100,7 +100,7 @@ EMBEDDING_MODEL_PRESETS: Dict[str, Dict[str, Any]] = {
         # Saved question vectors of every benchmark (src/query_embeddings.py).
         "benchmark_embeddings_source": {
             "repo_id": "mostafabehroozi/numinamath-2025", "repo_type": "dataset",
-            "revision": "878cbdb32b8fd8b5be1d7357a27dc78d71789cea",
+            "revision": "d8e28a4b5bcad5b7dfac78f3bb13f90901f9dd03",
             "folder": "benchmark_embeddings/Bert-MLM_arXiv-MP-class_zbMath",
         },
     },
@@ -111,7 +111,7 @@ EMBEDDING_MODEL_PRESETS: Dict[str, Dict[str, Any]] = {
         "large": True,            # 8B parameters: loaded in 16-bit, ~16 GB
         "benchmark_embeddings_source": {
             "repo_id": "mostafabehroozi/numinamath-2025", "repo_type": "dataset",
-            "revision": "878cbdb32b8fd8b5be1d7357a27dc78d71789cea",
+            "revision": "d8e28a4b5bcad5b7dfac78f3bb13f90901f9dd03",
             "folder": "benchmark_embeddings/MathLeap-Qwen-8B",
         },
     },
