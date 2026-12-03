@@ -214,6 +214,8 @@ def fake_world(tmp_path, monkeypatch):
     def download(repo, path, repo_type=None, revision=None, local_dir=None):
         out = os.path.join(local_dir or str(tmp_path / "dl"), path)
         os.makedirs(os.path.dirname(out), exist_ok=True)
+        if os.path.exists(out):  # like hf_hub_download: an existing file is reused (it may be memory-mapped)
+            return out
         with open(out, "wb") as handle:
             handle.write(files[path])
         return out
@@ -600,3 +602,18 @@ def test_copies_are_found_with_options_and_report_handles_no_answers(fake_world)
                "Nuclease", "Gyrase", "Exonuclease", "Transcriptase"]
     copy = with_options(stem, options)
     assert text_similarity(stem, copy) < 0.55 <= max(text_similarity(stem, copy), text_similarity(copy, copy))
+
+
+def test_combined_corpus_pool(fake_world):
+    """Two corpora searched as one pool: rows numbered across both, each example names its corpus."""
+    plan = osr.prepare_pair({"benchmark": "gpqa", "corpus": "Nemotron-Science-v1+Nemotron-Science-v1"},
+                            {"embedding_model": fake_world["model"], "neighbours": 4}, fake_world["dir"],
+                            download_fn=fake_world["download"], log=lambda *_: None)
+    for q, near in zip(plan["questions"], (3, 17, 29)):
+        rows = sorted(n["row"] for n in q["neighbours"][:2])
+        assert rows == [near, near + 40]  # the same row in both copies ties for the top
+        assert all(n["corpus"] == "Nemotron-Science-v1" for n in q["neighbours"])
+        assert 0 <= q["random"][0]["row"] < 80 and q["random"][0]["corpus"] == "Nemotron-Science-v1"
+    assert plan["texts"][43]["question"] == plan["texts"][3]["question"] == "Corpus question 3 about topic 3"
+    prompt, example = osr.build_prompt(plan, plan["questions"][0], "one_shot_similar", 0, {})
+    assert "Corpus question 3 about topic 3" in prompt and example["corpus"] == "Nemotron-Science-v1"

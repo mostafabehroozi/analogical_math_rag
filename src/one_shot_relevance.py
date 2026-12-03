@@ -80,6 +80,12 @@ def prepare_pair(pair: Mapping[str, Any], settings: Mapping[str, Any], local_dir
 
     ``pair``: ``{"benchmark": "gpqa", "corpus": "Nemotron-Science-v1", "sample": None}`` (``sample`` = a
     count, share or "15%" of the benchmark's questions, seeded; None = all).
+
+    ``corpus`` may join several corpora with "+" (e.g. "Nemotron-Science-v1+OpenScienceReasoning-2"): they are
+    searched as one pool (all embedded with the same model and recipe, so their scores compare), the similar arm
+    takes the best row of any of them and the random arm a row drawn uniformly from all of them. A row is then
+    numbered in the joined pool (the second corpus starts after the first one's last row) and every example
+    names the corpus it came from.
     """
     cfg = _settings(settings)
     benchmark, corpus_name = pair["benchmark"], pair["corpus"]
@@ -115,20 +121,45 @@ def prepare_pair(pair: Mapping[str, Any], settings: Mapping[str, Any], local_dir
     queries = vectors[vector_index]
     log(f"[{name}] all {len(rows)} questions match their saved {vector_info['name']} vectors (sha1)")
 
-    matrix, corpus_manifest = load_corpus_embeddings(corpus_name, cfg["embedding_model"], local_dir,
-                                                     download_fn=download_fn)
+    parts = corpus_name.split("+")
+    matrices, manifests, offsets, total = [], [], [], 0
+    k = int(cfg["neighbours"])
+    found_index, found_score = [], []
     t0 = time.time()
-    neighbour_index, neighbour_score = top_k_neighbours(queries, matrix, k=int(cfg["neighbours"]))
-    log(f"[{name}] nearest {cfg['neighbours']} of {len(matrix):,} corpus rows found in {time.time() - t0:.0f} s; "
+    for part in parts:
+        matrix, manifest = load_corpus_embeddings(part, cfg["embedding_model"], local_dir, download_fn=download_fn)
+        index, score = top_k_neighbours(queries, matrix, k=k)
+        matrices.append(matrix)
+        manifests.append(manifest)
+        offsets.append(total)
+        found_index.append(index + total)
+        found_score.append(score)
+        total += len(matrix)
+    neighbour_index, neighbour_score = np.concatenate(found_index, 1), np.concatenate(found_score, 1)
+    order = np.argsort(-neighbour_score, axis=1, kind="stable")[:, :k]
+    neighbour_index = np.take_along_axis(neighbour_index, order, 1)
+    neighbour_score = np.take_along_axis(neighbour_score, order, 1)
+    log(f"[{name}] nearest {k} of {total:,} corpus rows found in {time.time() - t0:.0f} s; "
         f"top-1 similarity median {np.median(neighbour_score[:, 0]):.3f}")
 
-    corpus = ScienceCorpus(corpus_name, local_dir, download_fn=download_fn)
+    def locate(global_row: int) -> Tuple[int, int]:
+        """(part, row in that corpus) of a row of the joined pool."""
+        part = int(np.searchsorted(offsets, global_row, side="right") - 1)
+        return part, int(global_row - offsets[part])
+
     repeats = int(cfg["repeats"])
-    random_rows = {(str(row["id"]), r): random_exemplar(name, row["id"], r, len(matrix), cfg["seed"])
+    random_rows = {(str(row["id"]), r): random_exemplar(name, row["id"], r, total, cfg["seed"])
                    for row in rows for r in range(repeats)}
     needed = set(int(i) for i in neighbour_index.ravel()) | set(random_rows.values())
     t0 = time.time()
-    texts = corpus.rows(sorted(needed))
+    texts: Dict[int, Dict[str, str]] = {}
+    for p, part in enumerate(parts):
+        mine = {locate(g)[1]: g for g in needed if locate(g)[0] == p}
+        if not mine:
+            continue
+        corpus = ScienceCorpus(part, local_dir, download_fn=download_fn)
+        for local, text in corpus.rows(sorted(mine)).items():
+            texts[mine[local]] = {**text, "corpus": part}
     log(f"[{name}] {len(texts):,} example rows read from {corpus_name} in {time.time() - t0:.0f} s "
         "(every question checked against its embedded sha1)")
     used = set(random_rows.values())
@@ -142,6 +173,7 @@ def prepare_pair(pair: Mapping[str, Any], settings: Mapping[str, Any], local_dir
             copy = max(text_similarity(row["stem"], corpus_question),
                        text_similarity(row["question"], corpus_question))
             neighbours.append({"rank": rank, "row": int(index), "similarity": float(score),
+                               "corpus": texts[int(index)]["corpus"],
                                "text_similarity": round(float(copy), 4),
                                "copy": bool(copy >= cfg["copy_text_threshold"])})
         similar = neighbours[0]
@@ -151,17 +183,19 @@ def prepare_pair(pair: Mapping[str, Any], settings: Mapping[str, Any], local_dir
         randoms = {}
         for r in range(repeats):
             index = random_rows[(str(row["id"]), r)]
-            randoms[r] = {"row": index, "similarity": float(np.dot(queries[qpos], np.asarray(matrix[index],
-                                                                                              np.float32)))}
+            part, local = locate(index)
+            randoms[r] = {"row": index, "corpus": parts[part],
+                          "similarity": float(np.dot(queries[qpos], np.asarray(matrices[part][local], np.float32)))}
         meta = {k: row[k] for k in ("domain", "subdomain", "in_main", "in_diamond", "category", "src") if k in row}
         questions.append({"id": row["id"], "question": row["question"], "stem": row["stem"],
                           "answer": row["answer"], "n_options": row["n_options"], "options": row["options"],
                           "meta": meta, "neighbours": neighbours, "similar": similar, "random": randoms})
     # Rows shown in a prompt keep their worked solution; the other neighbours only their question (RAM).
-    texts = {index: (text if index in used else {"question": text["question"]}) for index, text in texts.items()}
+    texts = {index: (text if index in used else {"question": text["question"], "corpus": text["corpus"]})
+             for index, text in texts.items()}
     return {"name": name, "benchmark": benchmark, "corpus": corpus_name, "questions": questions, "texts": texts,
             "settings": cfg, "query_vectors": vector_info["name"],
-            "corpus_manifest": {k: corpus_manifest.get(k) for k in ("rows", "dim", "text", "source_revision")}}
+            "corpus_manifest": [{k: m.get(k) for k in ("rows", "dim", "text", "source_revision")} for m in manifests]}
 
 
 def _sha1(text: str) -> str:
@@ -315,6 +349,7 @@ def run_experiment(plans: Sequence[Mapping[str, Any]], api_manager: Any, model_n
                 "key": key, "pair": plan["name"], "benchmark": plan["benchmark"], "corpus": plan["corpus"],
                 "arm": arm, "question_id": question["id"], "repeat": repeat, "model": model_name,
                 "example_row": example["row"] if example else None,
+                "example_corpus": example.get("corpus") if example else None,
                 "example_similarity": example["similarity"] if example else None,
                 "prompt_chars": len(prompt), "seconds": round(time.time() - started, 2),
                 "attempts": results.get(key, {}).get("attempts", 0) + 1, "settings_id": fingerprints[p],
