@@ -1,6 +1,31 @@
 from typing import List, Dict, Any, Optional, Tuple
 
-from src.benchmark_data import benchmark_name_for_target_index, uses_exact_final_answers
+from src.benchmark_data import benchmark_name_for_target_index, is_multiple_choice_benchmark, uses_exact_final_answers
+
+# Solver templates and their multiple-choice variant (same wording; the final answer is an option letter).
+MULTIPLE_CHOICE_TEMPLATE_VARIANTS = {
+    "mirror_hypothesis_gen_zero_shot_v1": "mirror_hypothesis_gen_zero_shot_mcq_v1",
+    "mirror_hypothesis_gen_v1": "mirror_hypothesis_gen_mcq_v1",
+    "mirror_hypothesis_gen_multi_shot_v1": "mirror_hypothesis_gen_multi_shot_mcq_v1",
+    "layer1_grouping_solver_v1": "layer1_grouping_solver_mcq_v1",
+}
+
+
+def template_for_question(template_name: str, config: Dict[str, Any], target_index: Optional[int] = None) -> str:
+    """``template_name``, or its multiple-choice variant when the current question is multiple-choice.
+
+    The current question's benchmark is ``config["_TARGET_BENCHMARK_FOR_QUERY"]`` (set per question by the
+    pipeline) or the configured target benchmark. Templates without a variant are returned unchanged.
+    """
+    variant = MULTIPLE_CHOICE_TEMPLATE_VARIANTS.get(template_name)
+    if variant is None:
+        return template_name
+    try:
+        multiple_choice = is_multiple_choice_benchmark(benchmark_name_for_target_index(config, target_index))
+    except (IndexError, ValueError):
+        multiple_choice = False
+    return variant if multiple_choice else template_name
+
 
 EXEMPLAR_FORMAT = "Question: {question}\nRationale and Answer: {solution}"
 # The one-shot mirror candidates' example layout (mirror_hypothesis_gen_v1).
@@ -458,6 +483,28 @@ Final Answer:
 </Required Output Format>
 """,
 
+    # Multiple-choice variant of layer1_grouping_solver_v1 (GPQA, MMLU-Pro).
+    "layer1_grouping_solver_mcq_v1": """You are an expert problem solver. Solve the Main Question, a multiple-choice question, using the provided solved examples as optional analogical guidance.
+
+Analyze the examples for useful reasoning patterns, but verify every step independently. Do not mention the examples in your answer. Return one coherent solution to the Main Question.
+
+<Solved Examples>
+{examples_block}
+</Solved Examples>
+
+<Main Question to Solve>
+{main_question_text}
+</Main Question to Solve>
+
+<Required Output Format>
+Rationale:
+[Your checked, step-by-step rationale]
+
+Final Answer:
+[Only the letter of the correct option, e.g. B]
+</Required Output Format>
+""",
+
     "final_solver_simple_v1": """**Objective:**
 Your task is to solve the **Main Question** by generating a clear, step-by-step **Rationale** and the **Final Answer**.
 
@@ -903,8 +950,76 @@ Rationale:
 [Formal step-by-step derivation]
 
 Final Answer:
-[Your final answer] 
+[Your final answer]
 </Your Answer/Output Format>
+""",
+
+    # Multiple-choice variants of the three solver templates above (GPQA, MMLU-Pro; see
+    # MULTIPLE_CHOICE_TEMPLATE_VARIANTS). Same wording and layout; the question is not only mathematical, and the
+    # final answer is the letter of one option, which src/multiple_choice.py reads and compares exactly.
+    "mirror_hypothesis_gen_zero_shot_mcq_v1": """You are an expert problem solver. Solve the following multiple-choice question step-by-step.
+
+<Question to Solve>
+{target_query}
+</Question to Solve>
+
+<Your Answer/Output Format>
+Rationale:
+[Formal step-by-step reasoning]
+
+Final Answer:
+[Only the letter of the correct option, e.g. B]
+</Your Answer/Output Format>
+""",
+
+    "mirror_hypothesis_gen_mcq_v1": """You are an expert in analogical reasoning, highly skilled at identifying and extracting patterns, reasoning pathways, problem-solving strategies, and conceptual frameworks from similar solved examples. Your primary task is to solve the main question by drawing meaningful analogies from the provided solved examples.
+
+<Instructions>
+Analyze the solved examples to identify key reasoning patterns, structures, and strategies that lead to their answers. Use these insights as guidance—rather than strict templates—and adapt them to the main question while applying your own reasoning to reach a solution. The main question is multiple-choice: choose exactly one of its lettered options.
+</Instructions>
+
+<Solved Examples>
+question:
+{exemplar_question}
+
+Solution:
+{exemplar_solution}
+</Solved Examples>
+
+<Main Question to Solve>
+{target_query}
+</Main Question to Solve>
+
+<Your Answer/Output Format>
+Rationale:
+[Your step-by-step rationale for the Main Question]
+
+Final Answer:
+[Only the letter of the correct option for the Main Question, e.g. B]
+</Your  Answer/Output Format>
+""",
+
+    "mirror_hypothesis_gen_multi_shot_mcq_v1": """You are an expert in analogical reasoning, highly skilled at identifying and extracting patterns, reasoning pathways, problem-solving strategies, and conceptual frameworks from similar solved examples. Your primary task is to solve the main question by drawing meaningful analogies from the provided solved examples.
+
+<Instructions>
+Analyze the solved examples to identify key reasoning patterns, structures, and strategies that lead to their answers. Use these insights as guidance—rather than strict templates—and adapt them to the main question while applying your own reasoning to reach a solution. The main question is multiple-choice: choose exactly one of its lettered options.
+</Instructions>
+
+<Solved Examples>
+{examples_block}
+</Solved Examples>
+
+<Main Question to Solve>
+{main_question_text}
+</Main Question to Solve>
+
+<Your Answer/Output Format>
+Rationale:
+[Your step-by-step rationale for the Main Question]
+
+Final Answer:
+[Only the letter of the correct option for the Main Question, e.g. B]
+</Your  Answer/Output Format>
 """,
 
     "mirror_verification_v1": """You are an expert in analogical reasoning, highly skilled at identifying and extracting patterns, reasoning pathways, problem-solving strategies, and conceptual frameworks from similar solved examples. Your primary task is to solve the main question by drawing meaningful analogies from the provided solved examples.
@@ -1784,12 +1899,28 @@ def create_main_from_simplified_proxy_prompt(original_main_question: str, simpli
 def create_mirror_hypothesis_zeroshot_prompt(target_query: str, config: Dict[str, Any]) -> str:
     """
     Creates a prompt to solve the Target Query zero-shot (for the R0 candidate).
+    A multiple-choice question (GPQA, MMLU-Pro) gets the template's multiple-choice variant.
     """
-    template_name = config.get("PROMPT_TEMPLATE_MIRROR_HYPOTHESIS_ZEROSHOT", "mirror_hypothesis_gen_zero_shot_v1")
+    template_name = template_for_question(
+        config.get("PROMPT_TEMPLATE_MIRROR_HYPOTHESIS_ZEROSHOT", "mirror_hypothesis_gen_zero_shot_v1"), config)
     if template_name not in PROMPT_TEMPLATES:
         return f"Error: Template {template_name} not found."
     template = PROMPT_TEMPLATES[template_name]
     return template.format(target_query=target_query)
+
+
+def create_mirror_hypothesis_oneshot_prompt(
+    target_query: str, exemplar_question: str, exemplar_solution: str, config: Dict[str, Any]
+) -> str:
+    """The one-shot (analogical) prompt: one solved example, then the Target Query.
+
+    ``PROMPT_TEMPLATE_MIRROR_HYPOTHESIS_ONESHOT`` (default mirror_hypothesis_gen_v1); a multiple-choice question
+    gets the template's multiple-choice variant.
+    """
+    template_name = template_for_question(
+        config.get("PROMPT_TEMPLATE_MIRROR_HYPOTHESIS_ONESHOT", "mirror_hypothesis_gen_v1"), config)
+    return PROMPT_TEMPLATES[template_name].format(
+        exemplar_question=exemplar_question, exemplar_solution=exemplar_solution, target_query=target_query)
 
 def create_core_simp_zero_shot_prompt(original_question: str) -> str:
     template = PROMPT_TEMPLATES["core_simplification_zero_shot_v1"]

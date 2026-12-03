@@ -36,7 +36,10 @@ from src.answer_bank import (
     PACKED_JUDGE, AnswerBank, JudgeCase, answer_bank_summary, build_case,
     get_answer_bank, parse_packed_reply, rule_verdict, same_answer,
 )
-from src.benchmark_data import benchmark_name_for_target_index, uses_exact_final_answers
+from src.benchmark_data import (
+    benchmark_name_for_target_index, is_multiple_choice_benchmark, uses_exact_final_answers,
+)
+from src.multiple_choice import evaluate_choice, is_letter_answer
 from src.context_logger import tolerated_api_failures
 
 # Pass@K attempts after the first correct one are not judged when
@@ -104,6 +107,19 @@ def evaluate_single_answer_with_llm(
     if not model_answer or not isinstance(model_answer, str):
         return {"is_correct": None, "status": "EMPTY_ANSWER", "error_details": None}
 
+    if (config.get("MULTIPLE_CHOICE_RULE_JUDGE", True) and is_letter_answer(ground_truth)
+            and _is_multiple_choice_target(config, target_index)):
+        # GPQA / MMLU-Pro target: the answer is one option letter, read by rules and compared exactly (no judge
+        # call). A retrieved example's worked solution (mirror steps) is not a bare letter and keeps the LLM judge.
+        verdict = evaluate_choice(model_answer, ground_truth)
+        if (verdict["judge_method"] != "choice_not_found" or api_manager is None
+                or not config.get("MULTIPLE_CHOICE_LLM_FALLBACK", True)):
+            return verdict
+        # No readable letter (e.g. an answer given as option text by a template without a multiple-choice
+        # variant): the LLM judge compares it with the correct letter.
+        judged = _call_llm_judge(model_answer, ground_truth, "evaluator_v2", api_manager, config)[0]
+        return {**judged, "judge_method": "llm_after_no_letter"}
+
     if config.get("ANSWER_BANK_ENABLED", False) and isinstance(ground_truth, str) and ground_truth.strip():
         return _evaluate_with_answer_bank(model_answer, ground_truth, api_manager, config)
 
@@ -127,6 +143,14 @@ def evaluate_single_answer_with_llm(
             template_name = "evaluator_v1"
 
     return _call_llm_judge(model_answer, ground_truth, template_name, api_manager, config)[0]
+
+
+def _is_multiple_choice_target(config: Dict[str, Any], target_index: Optional[int]) -> bool:
+    """Whether the question being judged comes from a multiple-choice benchmark (GPQA, MMLU-Pro)."""
+    try:
+        return is_multiple_choice_benchmark(benchmark_name_for_target_index(config, target_index))
+    except (IndexError, ValueError):  # no per-question benchmark metadata: judged as before
+        return False
 
 
 def _unwrap_response(response: Any) -> Dict[str, Any]:

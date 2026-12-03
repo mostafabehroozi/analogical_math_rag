@@ -28,6 +28,7 @@ from src.prompts import (
     create_reverse_transformation_solve_transformed_prompt,
     create_reverse_transformation_final_solve_prompt,
     create_mirror_hypothesis_zeroshot_prompt,
+    create_mirror_hypothesis_oneshot_prompt,
 )
 from src.utils import create_trace_entry
 from src.parallel_utils import run_parallel_api_calls
@@ -384,7 +385,6 @@ def _generate_hypotheses(
     
     # Load templates
     tmpl_zero = PROMPT_TEMPLATES.get("mirror_hypothesis_gen_zero_shot_v1", "{target_query}")
-    tmpl_few = PROMPT_TEMPLATES.get("mirror_hypothesis_gen_v1", "{target_query}")
 
     print(f"    -> [Mirror Phase 1] Generating Hypotheses for {len(candidate_indices)} candidates...")
 
@@ -414,11 +414,8 @@ def _generate_hypotheses(
             # R_cand: Few-Shot
             q_ex = exemplar_data['questions'][cand_idx]
             s_ex = exemplar_data['solutions'][cand_idx]
-            prompt = tmpl_few.format(
-                exemplar_question=q_ex,
-                exemplar_solution=s_ex,
-                target_query=target_query
-            )
+            # mirror_hypothesis_gen_v1, or its multiple-choice variant for GPQA / MMLU-Pro questions
+            prompt = create_mirror_hypothesis_oneshot_prompt(target_query, q_ex, s_ex, config)
 
         # Generate Hypothesis (Single attempt, Temp=0.0)
         resp = api_manager.generate_content(

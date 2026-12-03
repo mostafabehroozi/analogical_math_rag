@@ -27,7 +27,7 @@ import numpy as np
 from src.api_routing import is_pool, pool_label
 from src.evaluation import evaluate_single_answer_with_llm
 from src.parallel_utils import run_parallel_api_calls
-from src.prompts import EXEMPLAR_FORMAT, MIRROR_EXEMPLAR_FORMAT, PROMPT_TEMPLATES
+from src.prompts import EXEMPLAR_FORMAT, MIRROR_EXEMPLAR_FORMAT, PROMPT_TEMPLATES, template_for_question
 from src.utils import create_trace_entry
 
 # Per-example layout of each grouping template; any other template uses EXEMPLAR_FORMAT.
@@ -171,10 +171,11 @@ def build_group_prompt(
     template_name = config.get(
         "LAYER1_GROUPING_PROMPT_TEMPLATE", "layer1_grouping_solver_v1"
     )
-    template = PROMPT_TEMPLATES.get(template_name)
+    exemplar_format = _EXEMPLAR_FORMATS.get(template_name, EXEMPLAR_FORMAT)
+    # A multiple-choice question (GPQA, MMLU-Pro) gets the template's multiple-choice variant, if it has one.
+    template = PROMPT_TEMPLATES.get(template_for_question(template_name, config))
     if template is None:
         raise ValueError(f"Unknown LAYER1_GROUPING_PROMPT_TEMPLATE: {template_name!r}")
-    exemplar_format = _EXEMPLAR_FORMATS.get(template_name, EXEMPLAR_FORMAT)
 
     questions = exemplar_data.get("questions", [])
     solutions = exemplar_data.get("solutions", [])

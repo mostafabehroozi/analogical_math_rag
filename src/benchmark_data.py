@@ -91,8 +91,37 @@ TRAINING_BENCHMARK_SPECS: Dict[str, Dict[str, Any]] = {
     },
 }
 
+# Non-math, multiple-choice science benchmarks. A question is its text plus lettered options, built exactly like
+# the saved benchmark embeddings in mostafabehroozi/non-math_ds (src/multiple_choice.py); the ground truth is the
+# correct letter, judged by rules instead of an LLM. Revisions are the ones the embeddings were made from.
+GPQA_SOURCE = {
+    "path": "Idavidrein/gpqa",  # gated: accept its terms on Hugging Face and be logged in (HF token)
+    "revision": "83022cefff930aea54f654c0b282e74b9eeda5c6",
+    "files": {"extended": "gpqa_extended.csv", "main": "gpqa_main.csv", "diamond": "gpqa_diamond.csv"},
+}
+MULTIPLE_CHOICE_BENCHMARK_SPECS: Dict[str, Dict[str, Any]] = {
+    # gpqa = all 546 questions of gpqa_extended.csv (main = 448 of them, diamond = 198); options shuffled per
+    # question with a fixed seed from its Record ID, so the correct answer is not always "A".
+    **{
+        name: {
+            "path": GPQA_SOURCE["path"], "revision": GPQA_SOURCE["revision"], "split": "train",
+            "file": GPQA_SOURCE["files"][subset], "gpqa_subset": subset,
+            "answer_format": "multiple_choice", "loader": "gpqa",
+        }
+        for name, subset in (("gpqa", "extended"), ("gpqa_main", "main"), ("gpqa_diamond", "diamond"))
+    },
+    "mmlu_pro": {
+        "path": "TIGER-Lab/MMLU-Pro", "split": "test", "revision": "b189ec765aa7ed75c8acfea42df31fdae71f97be",
+        "question_field": "question", "answer_field": "answer",
+        "answer_format": "multiple_choice", "loader": "mmlu_pro",
+    },
+}
+MULTIPLE_CHOICE_BENCHMARKS = frozenset(MULTIPLE_CHOICE_BENCHMARK_SPECS)
+
 # Every benchmark loaded from Hugging Face (test and training splits).
-EXTERNAL_BENCHMARK_SPECS: Dict[str, Dict[str, Any]] = {**HUGGINGFACE_BENCHMARK_SPECS, **TRAINING_BENCHMARK_SPECS}
+EXTERNAL_BENCHMARK_SPECS: Dict[str, Dict[str, Any]] = {
+    **HUGGINGFACE_BENCHMARK_SPECS, **TRAINING_BENCHMARK_SPECS, **MULTIPLE_CHOICE_BENCHMARK_SPECS,
+}
 
 SUPPORTED_BENCHMARKS = ("numina_hard", *EXTERNAL_BENCHMARK_SPECS)
 
@@ -105,6 +134,11 @@ def normalize_benchmark_name(benchmark_name: Any) -> str:
 def uses_exact_final_answers(benchmark_name: Any) -> bool:
     """Whether the benchmark supplies gold final answers rather than solutions."""
     return normalize_benchmark_name(benchmark_name) in EXACT_FINAL_ANSWER_BENCHMARKS
+
+
+def is_multiple_choice_benchmark(benchmark_name: Any) -> bool:
+    """Whether the benchmark's questions carry lettered options and its ground truth is the correct letter."""
+    return normalize_benchmark_name(benchmark_name) in MULTIPLE_CHOICE_BENCHMARKS
 
 
 def selected_benchmark_names(config: Mapping[str, Any]) -> List[str]:
@@ -475,6 +509,9 @@ def load_external_benchmark_rows(
         from datasets import load_dataset as load_dataset_fn
 
     spec = EXTERNAL_BENCHMARK_SPECS[canonical_name]
+    if spec.get("answer_format") == "multiple_choice":
+        rows = load_multiple_choice_rows(canonical_name, load_dataset_fn)
+        return [row["question"] for row in rows], [row["answer"] for row in rows], [row["id"] for row in rows]
     load_args = [spec["path"]]
     if "name" in spec:
         load_args.append(spec["name"])
@@ -532,3 +569,97 @@ def load_huggingface_benchmark(
     """
     questions, ground_truths, _ = load_external_benchmark_rows(benchmark_name, load_dataset_fn)
     return questions, ground_truths
+
+
+def _gpqa_option_order(record_id: str) -> List[int]:
+    """The fixed option shuffle of one GPQA question (the same as its saved embedding).
+
+    Position i shows choice ``order[i]`` of [correct, incorrect 1, incorrect 2, incorrect 3].
+    """
+    import numpy as np
+
+    seed = int(hashlib.sha1(str(record_id).encode("utf-8")).hexdigest()[:8], 16)
+    return [int(i) for i in np.random.default_rng(seed).permutation(4)]
+
+
+def load_multiple_choice_rows(
+    benchmark_name: Any,
+    load_dataset_fn: Optional[Callable[..., Any]] = None,
+    *,
+    download_fn: Optional[Callable[..., str]] = None,
+) -> List[Dict[str, Any]]:
+    """Download one multiple-choice benchmark as rows (dataset order, the order of its saved embeddings).
+
+    Every row has ``id``, ``question`` (text + ``A) option`` lines), ``stem`` (text only), ``options``,
+    ``answer`` (the correct letter) and ``n_options``, plus the benchmark's own fields: GPQA ``record_id``,
+    ``in_main``, ``in_diamond``, ``domain``, ``subdomain``, ``option_order``; MMLU-Pro ``question_id``,
+    ``category``, ``src``.
+    """
+    from src.multiple_choice import LETTERS, with_options
+
+    name = normalize_benchmark_name(benchmark_name)
+    if name not in MULTIPLE_CHOICE_BENCHMARK_SPECS:
+        raise ValueError(f"{benchmark_name!r} is not a multiple-choice benchmark; expected one of: "
+                         f"{', '.join(MULTIPLE_CHOICE_BENCHMARK_SPECS)}.")
+    spec = MULTIPLE_CHOICE_BENCHMARK_SPECS[name]
+    rows: List[Dict[str, Any]] = []
+
+    if spec["loader"] == "gpqa":
+        import pandas as pd
+
+        if download_fn is None:
+            from huggingface_hub import hf_hub_download as download_fn
+        frames = {}
+        for subset, file in GPQA_SOURCE["files"].items():
+            try:
+                path = download_fn(GPQA_SOURCE["path"], file, repo_type="dataset", revision=GPQA_SOURCE["revision"])
+            except Exception as exc:  # gated dataset: the usual cause is a missing token or unaccepted terms
+                raise RuntimeError(
+                    f"Could not download {file} from {GPQA_SOURCE['path']} (a gated dataset): accept its terms on "
+                    "huggingface.co with your account and log in with a token of that account "
+                    f"(huggingface_hub.login or the HF_TOKEN environment variable). Error: {exc}") from exc
+            frames[subset] = pd.read_csv(path)
+        flags = {subset: set(frame["Record ID"]) for subset, frame in frames.items()}
+        for _, record in frames["extended"].iterrows():
+            record_id = str(record["Record ID"])
+            if spec["gpqa_subset"] != "extended" and record_id not in flags[spec["gpqa_subset"]]:
+                continue
+            choices = [record["Correct Answer"], record["Incorrect Answer 1"],
+                       record["Incorrect Answer 2"], record["Incorrect Answer 3"]]
+            order = _gpqa_option_order(record_id)
+            options = [str(choices[i]).strip() for i in order]
+            rows.append({
+                "id": record_id, "record_id": record_id,
+                "question": with_options(str(record["Question"]), options),
+                "stem": str(record["Question"]).strip(), "options": options,
+                "answer": LETTERS[order.index(0)], "n_options": 4,
+                "in_main": record_id in flags["main"], "in_diamond": record_id in flags["diamond"],
+                "domain": str(record["High-level domain"]), "subdomain": str(record["Subdomain"]),
+                "option_order": order,
+            })
+        if spec["gpqa_subset"] != "extended" and len(rows) != len(flags[spec["gpqa_subset"]]):
+            raise ValueError(f"{name}: {len(flags[spec['gpqa_subset']])} questions in {spec['file']} but "
+                             f"{len(rows)} found in gpqa_extended.csv.")
+    else:  # MMLU-Pro
+        if load_dataset_fn is None:
+            from datasets import load_dataset as load_dataset_fn
+        dataset = load_dataset_fn(spec["path"], split=spec["split"], revision=spec["revision"])
+        columns = {field: _column_values(dataset, field, name)
+                   for field in ("question_id", "question", "options", "answer", "category", "src")}
+        for i in range(len(columns["question"])):
+            options = [str(option).strip() for option in columns["options"][i]]
+            answer = str(columns["answer"][i]).strip()
+            if answer not in LETTERS[: len(options)]:
+                raise ValueError(f"{name} question {columns['question_id'][i]}: answer {answer!r} is not one of "
+                                 f"its {len(options)} options.")
+            rows.append({
+                "id": int(columns["question_id"][i]), "question_id": int(columns["question_id"][i]),
+                "question": with_options(str(columns["question"][i]), options),
+                "stem": str(columns["question"][i]).strip(), "options": options,
+                "answer": answer, "n_options": len(options),
+                "category": str(columns["category"][i]), "src": str(columns["src"][i]),
+            })
+
+    if not rows:
+        raise ValueError(f"Benchmark '{name}' produced no questions.")
+    return rows

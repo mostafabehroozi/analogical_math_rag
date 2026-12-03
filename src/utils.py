@@ -356,11 +356,41 @@ def load_embedding_model(config: dict, logger=None):
     if config.get("BENCHMARK_EMBEDDINGS_ENABLED"):
         try:
             from src.query_embeddings import saved_query_encoder
-            return saved_query_encoder(config, lambda: _load_sentence_transformer(config, logger), logger=logger)
+            return saved_query_encoder(config, lambda: _with_query_prompt(_load_sentence_transformer(config, logger),
+                                                                          config), logger=logger)
         except Exception as e:
             message = f"Saved benchmark embeddings could not be used ({e}); loading the embedding model instead."
             logger.critical(message, exc_info=True) if logger else print(f"ERROR: {message}")
-    return _load_sentence_transformer(config, logger)
+    return _with_query_prompt(_load_sentence_transformer(config, logger), config)
+
+
+class QueryPromptModel:
+    """A sentence-transformers model whose ``encode`` adds the model's query prompt (Qwen3-Embedding).
+
+    Retrieval queries must be embedded like the saved query vectors: ``prompt + text``; corpus files were
+    embedded without a prompt, so only the query side gets it.
+    """
+
+    def __init__(self, model, prompt: str):
+        self.model, self.prompt = model, prompt
+
+    def encode(self, sentences, *args, **kwargs):
+        kwargs.setdefault("prompt", self.prompt)
+        return self.model.encode(sentences, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self.model, name)
+
+
+def _with_query_prompt(model, config: dict):
+    if model is None:
+        return None
+    from src.corpus_filter import embedding_preset
+    try:
+        prompt = embedding_preset(config).get("query_prompt")
+    except ValueError:
+        prompt = None
+    return QueryPromptModel(model, prompt) if prompt else model
 
 
 def _load_sentence_transformer(config: dict, logger=None):

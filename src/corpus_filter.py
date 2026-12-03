@@ -87,6 +87,37 @@ EXEMPLAR_CORPUS_PRESETS: Dict[str, Dict[str, Any]] = {
         "synthetic_column": "synthetic",
         "synthetic_sources": ("metamath", "orca_math", "synthetic_math"),
     },
+    # Non-math science corpora (for GPQA / MMLU-Pro). Their rows are read by src/science_corpora.py
+    # (build_science_exemplar_data), embedded as question + reasoning + answer with Qwen3-Embedding-0.6B
+    # (kaggle_qwen_worker/). The synthetic/duplicate filter is NuminaMath-specific, so it is off for them.
+    **{
+        name: {
+            "hf_name": hf_name,
+            "revision": revision,
+            "local_dir": name,
+            "science": True,
+            "supports_filter": False,
+            "default_embedding_model": "Qwen3-Embedding-0.6B",
+            "embedding_file": f"embedding_{name}_full_chain_with_Qwen3-Embedding-0.6B.npy",
+            "embedding_source": {
+                "repo_id": "mostafabehroozi/non-math_ds",
+                "repo_type": "dataset",
+                "revision": "8b9d7de433e8f071c09d12b384f5ca6d17232217",
+                "filename": f"embeddings/Qwen3-Embedding-0.6B/embedding_{name}_full_chain_with_Qwen3-Embedding-0.6B.npy",
+                "bytes": size,
+                "sha256": sha256,
+            },
+            "rows": rows,
+            "synthetic_column": None,
+            "synthetic_sources": (),
+        }
+        for name, hf_name, revision, rows, size, sha256 in (
+            ("Nemotron-Science-v1", "nvidia/Nemotron-Science-v1", "82e1af468197076b4f0f392c239274eac032adc7",
+             226334, 463532160, "bfb0ce70167b1fb95ea77602eaf863f017f45c4cc4f2b559509aa59d8a4308ce"),
+            ("OpenScienceReasoning-2", "nvidia/OpenScienceReasoning-2", "174b02c9cdf231f220765b2a1d5ece4550921894",
+             1600812, 3278463104, "821a5d2f975af2882f5c991f62a63dc09bb2f1a29416057dbbc0ffaa83689884"),
+        )
+    },
 }
 
 # The model that embedded the corpus file must also embed every query, with the same settings.
@@ -113,6 +144,22 @@ EMBEDDING_MODEL_PRESETS: Dict[str, Dict[str, Any]] = {
             "repo_id": "mostafabehroozi/numinamath-2025", "repo_type": "dataset",
             "revision": "d8e28a4b5bcad5b7dfac78f3bb13f90901f9dd03",
             "folder": "benchmark_embeddings/MathLeap-Qwen-8B",
+        },
+    },
+    # The science corpora's model. Queries use Qwen3-Embedding's instructed query format (documents have no
+    # prompt); the saved GPQA / MMLU-Pro vectors are that format ("saved_query_variant").
+    "Qwen3-Embedding-0.6B": {
+        "hf_name": "Qwen/Qwen3-Embedding-0.6B",
+        "revision": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
+        "max_seq_length": 32768,
+        "large": False,
+        "query_prompt": ("Instruct: Given a multiple-choice science question, retrieve questions that test the "
+                         "same knowledge or reasoning\nQuery:"),
+        "saved_query_variant": "instructed",
+        "benchmark_embeddings_source": {
+            "repo_id": "mostafabehroozi/non-math_ds", "repo_type": "dataset",
+            "revision": "8b9d7de433e8f071c09d12b384f5ca6d17232217",
+            "folder": "benchmark_embeddings/Qwen3-Embedding-0.6B",
         },
     },
 }
@@ -144,20 +191,21 @@ def corpus_preset(config: Mapping[str, Any]) -> Dict[str, Any]:
 
 def embedding_preset(config: Mapping[str, Any]) -> Dict[str, Any]:
     """The chosen embedding model (``EXEMPLAR_EMBEDDING_MODEL``) and its file for the chosen corpus."""
-    name = config.get("EXEMPLAR_EMBEDDING_MODEL") or DEFAULT_EMBEDDING_MODEL
+    corpus = corpus_preset(config)
+    corpus_default = corpus.get("default_embedding_model", DEFAULT_EMBEDDING_MODEL)
+    name = config.get("EXEMPLAR_EMBEDDING_MODEL") or corpus_default
     if name not in EMBEDDING_MODEL_PRESETS:
         raise ValueError(
             f"EXEMPLAR_EMBEDDING_MODEL must be one of {sorted(EMBEDDING_MODEL_PRESETS)}, got {name!r}."
         )
-    corpus = corpus_preset(config)
-    if name == DEFAULT_EMBEDDING_MODEL:
+    if name == corpus_default:
         files = {"embedding_file": corpus["embedding_file"], "embedding_source": corpus.get("embedding_source")}
     else:
         files = corpus.get("other_embeddings", {}).get(name)
         if files is None:
             raise ValueError(
                 f"There is no {name} embedding file for {config.get('EXEMPLAR_CORPUS') or DEFAULT_EXEMPLAR_CORPUS}; "
-                f"use EXEMPLAR_EMBEDDING_MODEL={DEFAULT_EMBEDDING_MODEL!r} or another corpus."
+                f"use EXEMPLAR_EMBEDDING_MODEL={corpus_default!r} or another corpus."
             )
     return {"name": name, **EMBEDDING_MODEL_PRESETS[name], **files}
 
@@ -196,6 +244,9 @@ def filter_settings(config: Mapping[str, Any]) -> Dict[str, Any]:
     ``CORPUS_FILTER_ENABLED`` keeps the behaviour from before the filter existed.
     """
     enabled = config.get("CORPUS_FILTER_ENABLED", False)
+    preset = EXEMPLAR_CORPUS_PRESETS.get(config.get("EXEMPLAR_CORPUS") or DEFAULT_EXEMPLAR_CORPUS, {})
+    if preset.get("supports_filter") is False:
+        enabled = False  # science corpora: the NuminaMath synthetic/duplicate rules do not apply
     synthetic = config.get("CORPUS_FILTER_EXCLUDE_SYNTHETIC", True)
     duplicates = config.get("CORPUS_FILTER_EXCLUDE_DUPLICATES", True)
     match = config.get("CORPUS_FILTER_DUPLICATE_MATCH", "ignore_numbers")

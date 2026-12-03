@@ -94,6 +94,8 @@ def load_saved_vectors(folder: str, config: Mapping[str, Any]) -> Dict[str, Any]
                          f"not {preset['max_seq_length']}.")
     vectors: Dict[str, np.ndarray] = {}
     counts = {}
+    if preset.get("saved_query_variant"):
+        return _load_variant_vectors(folder, manifest, preset["saved_query_variant"])
     for name, item in sorted(manifest["benchmarks"].items()):
         array_path = os.path.join(folder, item["file"])
         if item.get("sha256") and _sha256(array_path) != item["sha256"]:
@@ -107,6 +109,44 @@ def load_saved_vectors(folder: str, config: Mapping[str, Any]) -> Dict[str, Any]
             vectors[text_key(text)] = row
         counts[name] = len(texts)
     return {"vectors": vectors, "manifest": manifest, "counts": counts}
+
+
+_VARIANT_SUFFIXES = ("_question", "_instructed")
+
+
+def _load_variant_vectors(folder: str, manifest: Mapping[str, Any], variant: str) -> Dict[str, Any]:
+    """Vectors of one query format (e.g. Qwen3's "instructed" one), keyed by the plain question text.
+
+    Folders made by kaggle_qwen_worker/ (GPQA, MMLU-Pro) hold three files per benchmark: ``<name>`` (question +
+    options), ``<name>_question`` and ``<name>_instructed`` (Qwen3's query prompt + question + options), each with a
+    rows file of ``text_sha1`` and no texts (GPQA's are not published). The pipeline embeds the plain question +
+    options text, so each ``<name>_<variant>`` vector is stored under the sha1 of the ``<name>`` text of the same row.
+    """
+    vectors: Dict[str, np.ndarray] = {}
+    counts = {}
+    benchmarks = manifest["benchmarks"]
+    for name, plain in sorted(benchmarks.items()):
+        if name.endswith(_VARIANT_SUFFIXES):
+            continue
+        item = plain if variant == "plain" else benchmarks.get(f"{name}_{variant}")
+        if item is None:
+            raise ValueError(f"{folder}: no {name}_{variant} vectors in {MANIFEST_FILE}.")
+        array_path = os.path.join(folder, item["file"])
+        if item.get("sha256") and _sha256(array_path) != item["sha256"]:
+            raise ValueError(f"{array_path} does not match the sha256 in {MANIFEST_FILE}.")
+        array = np.load(array_path).astype(np.float32, copy=False)
+        with open(os.path.join(folder, plain["rows_file"]), encoding="utf-8") as handle:
+            plain_rows = json.load(handle)
+        with open(os.path.join(folder, item["rows_file"]), encoding="utf-8") as handle:
+            variant_rows = json.load(handle)
+        ids = lambda rows: [{k: v for k, v in row.items() if k != "text_sha1"} for row in rows]  # noqa: E731
+        if array.ndim != 2 or array.shape[0] != len(plain_rows) or array.shape[1] != manifest["dim"] \
+                or ids(plain_rows) != ids(variant_rows):
+            raise ValueError(f"{array_path}: shape {array.shape} or row order does not match {plain['rows_file']}.")
+        for row, vector in zip(plain_rows, array):
+            vectors[row["text_sha1"]] = vector
+        counts[name] = len(plain_rows)
+    return {"vectors": vectors, "manifest": manifest, "counts": counts, "variant": variant}
 
 
 class SavedQueryEncoder:
