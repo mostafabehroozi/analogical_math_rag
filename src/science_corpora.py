@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Sequence
@@ -169,13 +170,17 @@ def exemplar_solution(reasoning: str, answer: str, max_chars: Optional[int] = No
 class ScienceCorpus:
     """Rows of a science corpus as (clean question, reasoning, final answer), in embedding-row order.
 
-    The source files are downloaded once into ``local_dir`` (Nemotron: two jsonl files, ~2.6 GB, indexed by
-    byte offset; OpenScienceReasoning-2: one parquet file, read by row group). Every returned question is
-    checked against the sha1 in ``corpus/<corpus>_rows.parquet``.
+    Nemotron-Science-v1: its two jsonl files (~2.6 GB) are downloaded once into ``local_dir`` and indexed by
+    byte offset. OpenScienceReasoning-2 (one 15.7 GB parquet file, 9 row groups of ~200k rows, no page index) is
+    never downloaded: it is read from Hugging Face over the network, only its ``input`` and ``output`` columns,
+    and only up to the last wanted row of each row group; just the wanted rows are kept, in memory and in
+    ``local_dir/fetched_rows.jsonl`` (reused by later runs). :meth:`prefetch` gets many rows in one pass, so the
+    pipeline fetches the targets' neighbours once instead of streaming a row group per question.
+    Every returned question is checked against the sha1 in ``corpus/<corpus>_rows.parquet``.
     """
 
     def __init__(self, corpus: str, local_dir: str, *, download_fn: Optional[Callable[..., str]] = None,
-                 rows_revision: Optional[str] = None):
+                 rows_revision: Optional[str] = None, remote_open: Optional[Callable[[str], Any]] = None):
         import pandas as pd
 
         if corpus not in SCIENCE_CORPORA:
@@ -194,8 +199,23 @@ class ScienceCorpus:
         self._files: Dict[str, str] = {}
         self._offsets: Dict[str, np.ndarray] = {}
         self._parquet = None
+        self._remote_open = remote_open
+        self._lock = threading.RLock()  # one reader at a time (pipeline threads share the corpus)
         self._cache: "OrderedDict[int, Dict[str, str]]" = OrderedDict()
         self.cache_rows = 4096
+        # Rows fetched from a parquet source are kept for good (memory + a jsonl file in local_dir).
+        self._kept: Dict[int, Dict[str, str]] = {}
+        self._kept_path = os.path.join(local_dir, "fetched_rows.jsonl")
+        if self.spec["format"] == "parquet" and os.path.exists(self._kept_path):
+            with open(self._kept_path, encoding="utf-8") as handle:
+                for line in handle:
+                    try:
+                        item = json.loads(line)
+                    except ValueError:  # a line cut by a crash
+                        continue
+                    index = int(item["row"])
+                    if 0 <= index < len(self.table) and sha1(item["question"]) == self.table["text_sha1"].iat[index]:
+                        self._kept[index] = {k: item[k] for k in ("question", "reasoning", "answer")}
 
     def __len__(self) -> int:
         return len(self.table)
@@ -223,20 +243,15 @@ class ScienceCorpus:
     def _raw_rows(self, indices: List[int]) -> Dict[int, Tuple[str, str, str]]:
         out: Dict[int, Tuple[str, str, str]] = {}
         if self.spec["format"] == "parquet":
-            import pyarrow.parquet as pq
-
             if self._parquet is None:
-                # OpenScienceReasoning-2: 14.6 GB in 9 row groups of ~200k rows (1.7 GB of reasoning each), so a
-                # group is streamed in small batches and only the wanted rows are kept (bounded RAM). The
-                # random-access copy (ensure_random_access) has 1,000-row groups and is used when present.
-                fast = self._random_access_path()
-                self._open_parquet(fast if os.path.exists(fast) else self._source_file(self.spec["file"]))
+                self._open_parquet()
             by_group: Dict[int, List[int]] = {}
             for index in indices:
                 by_group.setdefault(int(np.searchsorted(self._starts, index, side="right") - 1), []).append(index)
             for group, members in sorted(by_group.items()):
                 start, wanted = int(self._starts[group]), set(members)
                 last, position = max(members), int(self._starts[group])
+                # read sequentially from the start of the row group and stop after its last wanted row
                 for batch in self._parquet.iter_batches(batch_size=1000, row_groups=[group],
                                                         columns=["input", "output"]):
                     end = position + batch.num_rows
@@ -266,52 +281,52 @@ class ScienceCorpus:
             out[index] = (user, (bot.get("reasoning_content") or "").strip(), (bot.get("content") or "").strip())
         return out
 
-    def _open_parquet(self, path: str) -> None:
+    def _open_parquet(self) -> None:
+        """The source parquet file: read over the network from Hugging Face (only the byte ranges of the columns
+        and row groups that are read), or, when a ``download_fn`` was given (tests), from its local copy."""
         import pyarrow.parquet as pq
 
-        self._parquet = pq.ParquetFile(path, pre_buffer=False, buffer_size=8 << 20)
+        path = f"datasets/{self.spec['hf']}@{self.spec['revision']}/{self.spec['file']}"
+        if self._remote_open is not None:
+            handle: Any = self._remote_open(path)
+        elif self._download_fn is not None:
+            handle = self._source_file(self.spec["file"])
+        else:
+            from huggingface_hub import HfFileSystem
+
+            handle = HfFileSystem().open(path, "rb", block_size=16 << 20)
+        self._parquet = pq.ParquetFile(handle, pre_buffer=False, buffer_size=16 << 20)
         sizes = [self._parquet.metadata.row_group(g).num_rows for g in range(self._parquet.num_row_groups)]
         self._starts = np.concatenate([[0], np.cumsum(sizes)]).astype(np.int64)
         if int(self._starts[-1]) != len(self.table):
-            raise ValueError(f"{path}: {int(self._starts[-1])} rows, the row table has {len(self.table)}.")
+            raise ValueError(f"{self.spec['file']}: {int(self._starts[-1])} rows, the row table has {len(self.table)}.")
 
-    def _random_access_path(self, rows_per_group: int = 1000) -> str:
-        return os.path.join(self.local_dir, "source", f"{self.corpus}.rows{rows_per_group}.parquet")
-
-    def ensure_random_access(self, rows_per_group: int = 1000, *, delete_source: bool = False,
-                             log: Callable[[str], None] = print) -> None:
-        """Make single-row reads fast (the pipeline reads a few retrieved rows per question).
-
-        A parquet corpus with huge row groups (OpenScienceReasoning-2: ~200k rows each) is rewritten once into
-        ``local_dir/source/<corpus>.rows1000.parquet`` (same rows and order, ~15 GB, ~20-40 min); later calls
-        reuse it. ``delete_source`` removes the 14.6 GB original afterwards. Jsonl corpora need nothing.
-        """
-        if self.spec["format"] != "parquet":
+    def _keep(self, rows: Mapping[int, Dict[str, str]]) -> None:
+        if self.spec["format"] != "parquet" or not rows:
             return
-        import pyarrow as pa
-        import pyarrow.parquet as pq
+        os.makedirs(os.path.dirname(self._kept_path) or ".", exist_ok=True)
+        with open(self._kept_path, "a", encoding="utf-8") as handle:
+            for index, row in rows.items():
+                if index not in self._kept:
+                    handle.write(json.dumps({"row": int(index), **row}, ensure_ascii=False) + "\n")
+                    self._kept[index] = row
 
-        target = self._random_access_path(rows_per_group)
-        if not os.path.exists(target):
-            source = self._source_file(self.spec["file"])
-            reader = pq.ParquetFile(source, pre_buffer=False, buffer_size=8 << 20)
-            temporary, written, started = target + ".tmp", 0, time.time()
-            schema = reader.schema_arrow
-            fields = [schema.field("input"), schema.field("output")]
-            with pq.ParquetWriter(temporary, pa.schema(fields), compression="zstd") as writer:
-                for batch in reader.iter_batches(batch_size=rows_per_group, columns=["input", "output"]):
-                    writer.write_table(pa.Table.from_batches([batch]), row_group_size=rows_per_group)
-                    written += batch.num_rows
-                    if written % 100_000 < batch.num_rows:
-                        log(f"{self.corpus}: {written:,} of {len(self.table):,} rows rewritten for random access "
-                            f"({time.time() - started:.0f} s)")
-            if written != len(self.table):
-                raise ValueError(f"{self.corpus}: rewrote {written} rows, expected {len(self.table)}.")
-            os.replace(temporary, target)
-            if delete_source:
-                os.remove(source)
-                self._files.pop(self.spec["file"], None)
-        self._open_parquet(target)
+    def prefetch(self, indices: Iterable[int], log: Callable[[str], None] = print) -> int:
+        """Fetch many rows in one pass (one sequential read per row group) and keep them; returns how many
+        rows were fetched now (rows already kept are skipped)."""
+        wanted = sorted({int(i) for i in indices} - set(self._kept) - set(self._cache))
+        if not wanted:
+            return 0
+        started = time.time()
+        if self.spec["format"] == "parquet":
+            if self._parquet is None:
+                self._open_parquet()
+            groups = {int(np.searchsorted(self._starts, i, side="right") - 1) for i in wanted}
+            log(f"{self.corpus}: fetching {len(wanted):,} rows from {len(groups)} of "
+                f"{len(self._starts) - 1} row groups (network read, only the 'input' and 'output' columns)")
+        self.rows(wanted)
+        log(f"{self.corpus}: {len(wanted):,} rows fetched in {time.time() - started:.0f} s")
+        return len(wanted)
 
     # --- public --------------------------------------------------------------------------------------------
     def rows(self, indices: Iterable[int]) -> Dict[int, Dict[str, str]]:
@@ -320,19 +335,25 @@ class ScienceCorpus:
         for index in wanted:
             if not 0 <= index < len(self.table):
                 raise IndexError(f"{self.corpus} has no row {index}.")
-        out: Dict[int, Dict[str, str]] = {i: self._cache[i] for i in wanted if i in self._cache}
-        todo = [i for i in wanted if i not in out]
-        for index, (question, reasoning, answer) in (self._raw_rows(todo) if todo else {}).items():
-            question = clean_text(question, self.heads, self.tails)
-            if sha1(question) != self.table["text_sha1"].iat[index]:
-                raise RuntimeError(f"{self.corpus} row {index}: the question differs from the embedded one "
-                                   f"(corpus/{self.corpus}_rows.parquet).")
-            out[index] = {"question": question, "reasoning": reasoning, "answer": answer}
-            self._cache[index] = out[index]
-        for index in wanted:
-            self._cache.move_to_end(index)
-        while len(self._cache) > self.cache_rows:
-            self._cache.popitem(last=False)
+        with self._lock:
+            out: Dict[int, Dict[str, str]] = {i: self._kept[i] for i in wanted if i in self._kept}
+            out.update({i: self._cache[i] for i in wanted if i in self._cache and i not in out})
+            todo = [i for i in wanted if i not in out]
+            fresh: Dict[int, Dict[str, str]] = {}
+            for index, (question, reasoning, answer) in (self._raw_rows(todo) if todo else {}).items():
+                question = clean_text(question, self.heads, self.tails)
+                if sha1(question) != self.table["text_sha1"].iat[index]:
+                    raise RuntimeError(f"{self.corpus} row {index}: the question differs from the embedded one "
+                                       f"(corpus/{self.corpus}_rows.parquet).")
+                out[index] = fresh[index] = {"question": question, "reasoning": reasoning, "answer": answer}
+            self._keep(fresh)  # parquet rows are expensive to read again: kept for good
+            for index in wanted:
+                if index in self._kept:
+                    continue
+                self._cache[index] = out[index]
+                self._cache.move_to_end(index)
+            while len(self._cache) > self.cache_rows:
+                self._cache.popitem(last=False)
         return out
 
     def row(self, index: int) -> Dict[str, str]:
@@ -431,11 +452,11 @@ def build_science_exemplar_data(config: Mapping[str, Any], local_dir: Optional[s
     corpus = ScienceCorpus(name, local_dir, download_fn=download_fn)
     if len(embeddings) != len(corpus):
         raise ValueError(f"{name}: {len(embeddings)} embedding rows but {len(corpus)} corpus rows.")
-    corpus.ensure_random_access(log=log)
     by_sha1: Dict[str, List[int]] = {}
     for row, key in enumerate(corpus.table["text_sha1"].tolist()):
         by_sha1.setdefault(key, []).append(row)
-    log(f"{name}: {len(corpus):,} rows ({embeddings.shape[1]}-dim embeddings), texts read on demand")
+    log(f"{name}: {len(corpus):,} rows ({embeddings.shape[1]}-dim embeddings), texts read on demand "
+        "(call prefetch_science_neighbours once the targets are known)")
     return {
         "questions": CorpusColumn(corpus, "question"),
         "solutions": CorpusColumn(corpus, "solution", config.get("SCIENCE_EXEMPLAR_MAX_CHARS", 12000)),
@@ -445,6 +466,27 @@ def build_science_exemplar_data(config: Mapping[str, Any], local_dir: Optional[s
         "corpus_signature": corpus_signature(config),
         "science_corpus": corpus,
     }
+
+
+def prefetch_science_neighbours(exemplar_data: Mapping[str, Any], embedding_model: Any,
+                                target_questions: Sequence[str], config: Mapping[str, Any], *,
+                                log: Callable[[str], None] = print) -> int:
+    """Fetch, in one pass, the corpus rows the run can retrieve: the ``SCIENCE_PREFETCH_TOP_K`` (default 64)
+    nearest rows of every target question, embedded exactly as retrieval embeds it (``embedding_model.encode``
+    on the target text). Retrieval asks for far fewer, so its rows are all here; any other row still works,
+    read on demand. Does nothing for a non-science corpus. Returns the number of rows fetched now."""
+    corpus = exemplar_data.get("science_corpus") if exemplar_data else None
+    if corpus is None or not target_questions:
+        return 0
+    k = int(config.get("SCIENCE_PREFETCH_TOP_K", 64))
+    texts = [str(q) for q in target_questions]
+    queries = np.asarray(embedding_model.encode(texts, batch_size=32, show_progress_bar=False,
+                                                convert_to_numpy=True), dtype=np.float32)
+    queries = queries / np.maximum(np.linalg.norm(queries, axis=1, keepdims=True), 1e-12)
+    index, _ = top_k_neighbours(queries, exemplar_data["embeddings"], k=k)
+    wanted = {int(i) for i in index.ravel() if i >= 0}
+    log(f"{corpus.corpus}: {len(wanted):,} distinct neighbour rows (top {k}) of {len(texts)} target questions")
+    return corpus.prefetch(wanted, log=log)
 
 
 def top_k_neighbours(queries: np.ndarray, matrix: np.ndarray, k: int = 1,

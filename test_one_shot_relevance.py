@@ -357,6 +357,85 @@ def test_openscience_reader_streams_row_groups(tmp_path, monkeypatch):
         corpus.rows([n])
 
 
+def test_openscience_is_streamed_not_downloaded_and_prefetched(tmp_path, monkeypatch):
+    """The 15.7 GB parquet is never downloaded: it is read remotely (only 'input'/'output', only up to the last
+    wanted row of a row group), fetched rows are kept in local_dir, and the targets' neighbours are prefetched."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    n = 3000
+    questions = [f"Science question {i}" for i in range(n)]
+    source = tmp_path / "osr.parquet"
+    rng = np.random.default_rng(0)
+    junk = ["".join(rng.choice(list("abcdefghij"), 400)) for _ in range(n)]  # a big column that must not be read
+    pq.write_table(pa.table({"expected_answer": junk, "input": questions,
+                             "output": [f"<think>thinking {i}</think>\nThe answer is {'ABCD'[i % 4]}."
+                                        for i in range(n)]}), source, row_group_size=1000, compression="none")
+    table = tmp_path / "rows.parquet"
+    pd.DataFrame({"idx": range(n), "text_sha1": [_sha1(q) for q in questions]}).to_parquet(table)
+    files = {"corpus/OpenScienceReasoning-2_rows.parquet": table.read_bytes(),
+             "corpus/OpenScienceReasoning-2_cleaning.json": b"{}"}
+
+    def download(repo, path, repo_type=None, revision=None, local_dir=None):
+        assert path in files, f"{path} must not be downloaded"
+        out = os.path.join(local_dir, path)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        with open(out, "wb") as handle:
+            handle.write(files[path])
+        return out
+
+    opened, read_bytes = [], [0]
+
+    class Counting:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def read(self, *args):
+            data = self.handle.read(*args)
+            read_bytes[0] += len(data)
+            return data
+
+        def __getattr__(self, name):
+            return getattr(self.handle, name)
+
+    def remote_open(path):
+        opened.append(path)
+        return Counting(open(source, "rb"))
+
+    monkeypatch.setitem(science_corpora.SCIENCE_CORPORA["OpenScienceReasoning-2"], "rows", n)
+    work = str(tmp_path / "w")
+    corpus = science_corpora.ScienceCorpus("OpenScienceReasoning-2", work, download_fn=download,
+                                           remote_open=remote_open)
+    assert corpus.rows([5, 1003])[1003] == {"question": "Science question 1003", "reasoning": "thinking 1003",
+                                            "answer": "The answer is D."}
+    assert opened == ["datasets/nvidia/OpenScienceReasoning-2@174b02c9cdf231f220765b2a1d5ece4550921894/"
+                      "train/OpenScienceReasoning-2.parquet"]
+    assert read_bytes[0] < sum(map(len, junk)) // 3  # neither the junk column nor the third row group
+
+    # prefetch: the targets' nearest rows, embedded like retrieval does
+    emb = rng.normal(size=(n, 16)).astype(np.float32)
+    emb /= np.linalg.norm(emb, axis=1, keepdims=True)
+    targets = {"target A": emb[2500] + 0.01, "target B": emb[42] + 0.01}
+
+    class Encoder:
+        def encode(self, texts, **kwargs):
+            return np.stack([targets[t] for t in texts])
+
+    exemplar_data = {"science_corpus": corpus, "embeddings": emb}
+    fetched = science_corpora.prefetch_science_neighbours(exemplar_data, Encoder(), list(targets),
+                                                          {"SCIENCE_PREFETCH_TOP_K": 3}, log=lambda *_: None)
+    assert fetched == 6
+    assert {2500, 42} <= set(corpus._kept)
+
+    # a new corpus (a restart) reads the kept rows from local_dir without opening the source again
+    def no_remote(path):
+        raise AssertionError("the source must not be opened again")
+
+    again = science_corpora.ScienceCorpus("OpenScienceReasoning-2", work, download_fn=download, remote_open=no_remote)
+    assert again.rows([2500, 42, 5, 1003])[2500]["question"] == "Science question 2500"
+    assert science_corpora.prefetch_science_neighbours({}, Encoder(), ["target A"], {}) == 0
+
+
 # --- the main pipeline (run_experiments / Layer 1) with a science corpus --------------------------------
 def test_science_corpus_presets_and_filter_off():
     from src.corpus_filter import apply_exemplar_corpus, corpus_signature, embedding_preset, filter_settings
