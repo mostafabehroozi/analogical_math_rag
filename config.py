@@ -15,7 +15,8 @@ RESULTS_DIR = os.path.join(BASE_OUTPUT_DIR, "results")
 
 CONFIG = {
     #  Benchmark Selection
-    # Test sets: "numina_hard", "math500", "gsm8k", "aime25", "aime26".
+    # Test sets: "numina_hard", "math500", "gsm8k", "aime25", "aime26", "minerva_math" (272 MIT OCW
+    # problems) and "olympiadbench" (the 674 text-only English math competition problems, OE_TO_maths_en_COMP).
     # Layer-1 training sets: "gsm8k_train" (7,473), "math_train" (7,500), "aime22", "aime23",
     # "aime24" (30 each). NuminaMath holds copies of all training sets; the duplicate guard
     # below keeps a training question from retrieving its own copy.
@@ -384,7 +385,8 @@ CONFIG = {
     # (4096 dims, NuminaMath-1.5 only; the 8B model needs about 16 GB of RAM or GPU memory).
     # rebuild_derived_paths() sets EMBEDDING_MODEL_PATH(_HF) and the embedding file from it.
     "EXEMPLAR_EMBEDDING_MODEL": "Bert-MLM_arXiv-MP-class_zbMath",
-    # Benchmark questions (numina_hard, math500, gsm8k, aime25, aime26 and the training sets) embedded once on a
+    # Benchmark questions (numina_hard, math500, gsm8k, aime25, aime26, minerva_math, olympiadbench and the
+    # training sets) embedded once on a
     # GPU and saved per model (src/query_embeddings.py). Retrieval then never embeds them
     # here; the model is only loaded for a text without a saved vector. The folder
     # (default <EMBEDDINGS_DIR>/benchmark_embeddings/<model>) is downloaded if missing.

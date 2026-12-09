@@ -15,7 +15,8 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 # ground truths must be compared directly with evaluator_v2, without trying to
 # parse a chain-of-thought or a ``\\boxed{...}`` line.
 EXACT_FINAL_ANSWER_BENCHMARKS = frozenset(
-    {"math500", "math_500", "math-500", "aime25", "aime26", "aime22", "aime23", "aime24"}
+    {"math500", "math_500", "math-500", "aime25", "aime26", "aime22", "aime23", "aime24",
+     "minerva_math", "olympiadbench"}
 )
 
 
@@ -48,6 +49,33 @@ HUGGINGFACE_BENCHMARK_SPECS: Dict[str, Dict[str, Any]] = {
         "question_field": "problem",
         "answer_field": "answer",
         "answer_format": "exact",
+    },
+    "minerva_math": {
+        # Minerva Math (Lewkowycz et al., 2022): 272 MIT OpenCourseWare problems (solid-state chemistry,
+        # astronomy, differential equations, physics, ...), the copy used by the Qwen2.5-Math evaluation. The
+        # answer is the \\boxed{} content of each worked solution (checked equal on all 272 rows against
+        # knoveleng/Minerva-Math); many are rounded decimals in scientific notation such as 4.5e33.
+        "path": "math-ai/minervamath",
+        "split": "test",
+        "revision": "ee46ddc498933b1977577953250ca5c66be64f96",
+        "question_field": "question",
+        "answer_field": "answer",
+        "answer_format": "exact",
+    },
+    "olympiadbench": {
+        # OlympiadBench (He et al., 2024), text-only version only: the open-ended English math competition
+        # problems without images (OE_TO_maths_en_COMP, 674 questions, ids 1606-3102), not the multimodal,
+        # Chinese, physics or theorem-proving parts. ``final_answer`` is a one-item list; 93 questions have
+        # several answers ("69,84"), 9 a unit and one a numerical tolerance, which the ground truth spells out
+        # (_format_olympiadbench_answer). The id is OlympiadBench's own question id.
+        "path": "Hothan/OlympiadBench",
+        "name": "OE_TO_maths_en_COMP",
+        "split": "train",
+        "revision": "91184b52131e7fc9455fef848035173aea8cc01a",
+        "question_field": "question",
+        "answer_field": "final_answer",
+        "answer_format": "olympiadbench",
+        "id_field": "id",
     },
 }
 
@@ -483,6 +511,47 @@ def _column_values(dataset: Any, field: str, benchmark_name: str) -> List[Any]:
         ) from exc
 
 
+def _optional_column(dataset: Any, field: str, length: int) -> List[Any]:
+    """One column's values, or ``None`` for every row when the dataset has no such column."""
+    available = getattr(dataset, "column_names", None)
+    if available is None and isinstance(dataset, Mapping):
+        available = list(dataset)
+    if available is not None and field not in available:
+        return [None] * length
+    return list(dataset[field])
+
+
+def _is_missing(value: Any) -> bool:
+    """None, NaN, or the empty / "None" strings OlympiadBench stores for an absent unit or tolerance."""
+    if value is None:
+        return True
+    if isinstance(value, float) and value != value:
+        return True
+    return str(value).strip() in ("", "None", "none", "nan")
+
+
+def _format_olympiadbench_answer(final_answer: Any, unit: Any = None, error: Any = None) -> str:
+    """One OlympiadBench ground truth: the final answer(s), then its unit and tolerance when it has them.
+
+    ``final_answer`` is a one-item list such as ``["$69$,$84$"]`` (several answers in one string). The ``$``
+    math delimiters are dropped, so the judge sees ``69,84`` like a MATH-500 answer; a unit (``km``,
+    ``minute``, ``^{\\circ}``) and the tolerance of the one approximate question are appended in words.
+    """
+    if isinstance(final_answer, str):
+        answers = [final_answer]
+    else:
+        try:
+            answers = [str(item) for item in final_answer]
+        except TypeError:
+            answers = [str(final_answer)]
+    text = ", ".join(answer.replace("$", "").strip() for answer in answers if answer.replace("$", "").strip())
+    if not _is_missing(unit):
+        text += f" (unit: {str(unit).replace('$', '').strip()})"
+    if not _is_missing(error):
+        text += f" (answers within {str(error).strip()} of this value are correct)"
+    return text
+
+
 _AIME_URL = re.compile(r"(\d{4})_AIME_(I{1,2})_Problems/Problem_(\d+)")
 
 
@@ -543,10 +612,21 @@ def load_external_benchmark_rows(
         raw_questions = [raw_questions[row] for _, row, _ in picked]
         raw_answers = [raw_answers[row] for _, row, _ in picked]
         ids = [label for _, _, label in picked]
+    if "id_field" in spec:  # the benchmark's own question id (OlympiadBench "1606"), else the row number
+        own_ids = _optional_column(dataset, spec["id_field"], len(raw_questions))
+        if all(value is not None for value in own_ids):
+            ids = [str(value).strip() for value in own_ids]
+            if len(set(ids)) != len(ids):
+                raise ValueError(f"Benchmark '{canonical_name}' has duplicate {spec['id_field']!r} values.")
 
     questions = [str(question).strip() for question in raw_questions]
     if spec["answer_format"] == "gsm8k":
         ground_truths = [_format_gsm8k_answer(answer) for answer in raw_answers]
+    elif spec["answer_format"] == "olympiadbench":
+        units = _optional_column(dataset, "unit", len(raw_answers))
+        errors = _optional_column(dataset, "error", len(raw_answers))
+        ground_truths = [_format_olympiadbench_answer(answer, unit, error)
+                         for answer, unit, error in zip(raw_answers, units, errors)]
     else:
         ground_truths = [str(answer).strip() for answer in raw_answers]
 

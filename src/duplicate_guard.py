@@ -54,6 +54,8 @@ BENCHMARK_FAMILY = {
     "gsm8k_train": "gsm8k", "gsm8k": "gsm8k",
     "math_train": "math", "math500": "math",
     "aime22": "aime", "aime23": "aime", "aime24": "aime", "aime25": "aime", "aime26": "aime",
+    # Test sets without a training split here; no cosine preset is measured for them (text test only).
+    "minerva_math": "minerva", "olympiadbench": "olympiadbench",
     "numina_hard": "numina",
 }
 

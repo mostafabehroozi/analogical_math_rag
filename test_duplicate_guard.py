@@ -79,6 +79,19 @@ def fake_load_dataset(*args, split=None, revision=None):
                     urls.append(f"https://aops/wiki/index.php/{year}_AIME_{exam}_Problems/Problem_{number}")
                     problems.append(f"AIME {year} {exam} #{number}")
         return FakeDataset(problem=problems, url=urls, answer=[str(i) for i in range(len(urls))])
+    if path == "math-ai/minervamath":
+        assert split == "test" and revision == HUGGINGFACE_BENCHMARK_SPECS["minerva_math"]["revision"]
+        return FakeDataset(question=[f"Minerva problem {i}" for i in range(272)],
+                           answer=["4.5e33", "\\frac{\\pi}{2}"] + [str(i) for i in range(2, 272)])
+    if path == "Hothan/OlympiadBench":
+        assert args[1:] == ("OE_TO_maths_en_COMP",) and split == "train"
+        n = 674
+        final = [[f"${i}$"] for i in range(n)]
+        final[1], final[2], final[3] = ["$69$,$84$"], ["$\\frac{41}{12}$"], ["4.2"]
+        unit, error = ["None"] * n, [None] * n
+        unit[2], unit[3], error[3] = "km", "%", "1e-1"
+        return FakeDataset(id=[1606 + i for i in range(n)], question=[f"Olympiad problem {i}" for i in range(n)],
+                           final_answer=final, unit=unit, error=error)
     raise AssertionError(path)
 
 
@@ -193,8 +206,10 @@ class RetrievalTest(unittest.TestCase):
 class BenchmarkTest(unittest.TestCase):
     def test_training_sets_are_not_external_test_benchmarks(self):
         self.assertNotIn("gsm8k_train", HUGGINGFACE_BENCHMARK_SPECS)
-        self.assertEqual(external_evaluation_benchmarks(), ["math500", "gsm8k", "aime25", "aime26"])
-        self.assertTrue({"aime22", "aime23", "aime24"} <= EXACT_FINAL_ANSWER_BENCHMARKS)
+        self.assertEqual(external_evaluation_benchmarks(),
+                         ["math500", "gsm8k", "aime25", "aime26", "minerva_math", "olympiadbench"])
+        self.assertTrue({"aime22", "aime23", "aime24", "minerva_math", "olympiadbench"}
+                        <= EXACT_FINAL_ANSWER_BENCHMARKS)
 
     def test_aime_years_come_in_exam_order(self):
         questions, answers, ids = load_external_benchmark_rows("aime23", fake_load_dataset)
@@ -202,6 +217,26 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(ids[:3], ["2023_AIME_I/1", "2023_AIME_I/2", "2023_AIME_I/3"])
         self.assertEqual(ids[15], "2023_AIME_II/1")
         self.assertEqual(questions[0], "AIME 2023 I #1")
+
+    def test_minerva_math_answers_are_exact(self):
+        questions, answers, ids = load_external_benchmark_rows("minerva_math", fake_load_dataset)
+        self.assertEqual((len(questions), ids[:2], ids[-1]), (272, [0, 1], 271))
+        self.assertEqual(answers[:2], ["4.5e33", "\\frac{\\pi}{2}"])
+        self.assertEqual(dg.BENCHMARK_FAMILY["minerva_math"], "minerva")
+
+    def test_olympiadbench_text_only_answers_units_and_tolerance(self):
+        questions, answers, ids = load_external_benchmark_rows("olympiadbench", fake_load_dataset)
+        self.assertEqual((len(questions), ids[:2]), (674, ["1606", "1607"]))
+        self.assertEqual(answers[:4], ["0", "69,84", "\\frac{41}{12} (unit: km)",
+                                       "4.2 (unit: %) (answers within 1e-1 of this value are correct)"])
+        self.assertEqual(HUGGINGFACE_BENCHMARK_SPECS["olympiadbench"]["name"], "OE_TO_maths_en_COMP")  # text-only
+
+    def test_new_test_sets_load_as_targets(self):
+        config = {"TARGET_BENCHMARKS": ["minerva_math", "olympiadbench"],
+                  "BENCHMARK_SAMPLE": {"olympiadbench": 0.1}, "DUPLICATE_GUARD_ENABLED": False}
+        questions, answers, names = load_target_benchmarks(config, {}, load_json_fn=lambda p: None,
+                                                           load_dataset_fn=fake_load_dataset)
+        self.assertEqual((names.count("minerva_math"), names.count("olympiadbench")), (272, 67))
 
     def test_sample_sizes(self):
         self.assertEqual(benchmark_sample_size(None, 200), 200)

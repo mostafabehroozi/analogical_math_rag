@@ -127,7 +127,7 @@ def evaluate_single_answer_with_llm(
     has_exact_final_answers = uses_exact_final_answers(target_benchmark)
 
     if has_exact_final_answers:
-        # MATH-500 and AIME expose a dedicated final-answer field. Always compare
+        # MATH-500, AIME, Minerva Math and OlympiadBench expose a dedicated final-answer field. Always compare
         # it directly; boxed-line parsing is only for solution/rationale fields.
         template_name = "evaluator_v2"
     else:
