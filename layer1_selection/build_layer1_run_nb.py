@@ -1,33 +1,46 @@
-"""Build the Layer-1 run notebook (Kaggle CLI controller) from the bench16-trainsets controller notebook.
+"""Build a model's Layer-1 run notebook (Kaggle CLI controller) from the bench16-trainsets controller notebook.
 
-    python layer1_selection/build_layer1_run_nb.py "<downloaded bench16-trainsets-cli.ipynb>" <output.ipynb>
+    python layer1_selection/build_layer1_run_nb.py "<downloaded bench16-trainsets-cli.ipynb>" <run> <output.ipynb>
 
-The first run: GPT-6 Luna on its 3,600 NuminaMath-1.5 targets (layer1_targets/ on Hugging Face), the trainsets
-experiment with two-shot candidates added (Layer-1 grouping: pairs of the 3 nearest retrieved samples), 5 workers.
+<run> is a key of RUNS: luna, haiku, gemma, gptoss. Each run takes its model's lists (layer1_targets/ on Hugging Face)
+and the trainsets experiment with two-shot candidates added (Layer-1 grouping: pairs of the 3 nearest retrieved
+samples), 5 distributed workers. The generator (adaptation, solver, simplification) is the run's model; the evaluator
+stays GPT-6 Luna in every run.
 """
 import json
 import re
 import sys
 
-SRC, OUT = sys.argv[1], sys.argv[2]
-nb = json.loads(open(SRC, encoding="utf-8").read())
-cells = nb["cells"]
-
 HF_REV = "b3a2045e9cee524d4f5270b3b7f30ab436c0adff"   # layer1_targets v2 (one exact near-copy rule)
-MODELS = ["gpt-6-luna", "claude-haiku-5-5", "gemma-4-30b", "gpt-oss-120b"]
+LIST_MODELS = ["gpt-6-luna", "claude-haiku-5-5", "gemma-4-30b", "gpt-oss-120b"]   # the names in the list files
 TAG = "mathleap_core30_seed42"
-TASK_NAME = "bench-16-layer1-numina-luna"
-RUN_ID = "Layer1_Numina3600_ZS3-1S3-2Stop3-R3-Mir5_gpt-6-luna_mathleap"
-EXPERIMENT = "numina15hard3600_Zshot3-1shot3-2shot3-ret3-mir5_gpt-6-luna_mathleap"
+EVALUATOR = "openai/gpt-6-luna"
 WORKERS = 5
+ALL_PARTS = ["numina15", "gsm8k_train", "math_train"]
 
 
-def text(i):
-    return "".join(cells[i]["source"])
+def _names(short, parts):
+    """Task name, run ID and experiment name of a run."""
+    if parts == ["numina15"]:   # the first run (GPT-6 Luna, NuminaMath only) keeps its names
+        return (f"bench-16-layer1-numina-{short.split('-')[-1]}",
+                f"Layer1_Numina3600_ZS3-1S3-2Stop3-R3-Mir5_{short}_mathleap",
+                f"numina15hard3600_Zshot3-1shot3-2shot3-ret3-mir5_{short}_mathleap")
+    return (f"bench-16-layer1-{short}",
+            f"Layer1_Numina3600-GSM1200-MATH1200_ZS3-1S3-2Stop3-R3-Mir5_{short}_eval-gpt-6-luna_mathleap",
+            f"numina3600-gsm1200-math1200_Zshot3-1shot3-2shot3-ret3-mir5_{short}_eval-gpt-6-luna_mathleap")
 
 
-def put(i, value):
-    cells[i]["source"] = value.splitlines(keepends=True)
+# effort: the Kaggle reasoning effort of the generator ("none" = no reasoning, "default" = send nothing, or a level).
+RUNS = {
+    "luna": {"label": "GPT-6 Luna", "list_model": "gpt-6-luna", "generator": "openai/gpt-6-luna", "short": "gpt-6-luna",
+             "parts": ["numina15"], "effort": "none"},
+    "haiku": {"label": "Claude Haiku 5.5", "list_model": "claude-haiku-5-5", "generator": "anthropic/claude-haiku-5-5",
+              "short": "claude-haiku-5-5", "parts": ALL_PARTS, "effort": "default"},
+    "gemma": {"label": "Gemma 4 31B", "list_model": "gemma-4-30b", "generator": "google/gemma-4-31b",
+              "short": "gemma-4-31b", "parts": ALL_PARTS, "effort": "default"},
+    "gptoss": {"label": "GPT-OSS 120B", "list_model": "gpt-oss-120b", "generator": "openai/gpt-oss-120b",
+               "short": "gpt-oss-120b", "parts": ALL_PARTS, "effort": "low"},
+}
 
 
 def sub(value, old, new, count=1):
@@ -35,23 +48,45 @@ def sub(value, old, new, count=1):
     return value.replace(old, new, count) if count else value.replace(old, new)
 
 
-# ---- header markdown -----------------------------------------------------------------------------------------
-put(0, f"""# Layer 1 on NuminaMath-1.5 hard questions through the Kaggle CLI: GPT-6 Luna (remote task, started from this notebook)
+def build(src_path, run_key, out_path):
+    run = RUNS[run_key]
+    gen, parts = run["generator"], run["parts"]
+    task_name, run_id, experiment = _names(run["short"], parts)
+    n_questions = 3600 * ("numina15" in parts) + 1200 * len([p for p in parts if p != "numina15"])
+    own_evaluator = gen == EVALUATOR
+    nb = json.loads(open(src_path, encoding="utf-8").read())
+    cells = nb["cells"]
+
+    def text(i):
+        return "".join(cells[i]["source"])
+
+    def put(i, value):
+        cells[i]["source"] = value.splitlines(keepends=True)
+
+    parts_words = {"numina15": "its 3,600 NuminaMath-1.5 targets (`numina_hard`)",
+                   "gsm8k_train": "its 1,200 `gsm8k_train` questions", "math_train": "its 1,200 `math_train` questions"}
+    what = ", ".join(parts_words[p] for p in parts)
+    roles = (f"every role on {gen}" if own_evaluator else
+             f"generator (adaptation, solver, simplification) **{gen}**, evaluator **{EVALUATOR}** (unchanged)")
+
+    # ---- header markdown -------------------------------------------------------------------------------------
+    put(0, f"""# Layer 1 through the Kaggle CLI: {run['label']} (remote task, started from this notebook)
 
 A **normal** notebook (not a Benchmark Task), CPU, *Internet on*. It only controls the run; the work happens in a
-separate Kaggle Benchmarks task (`{TASK_NAME}`) that keeps running after you close this notebook.
+separate Kaggle Benchmarks task (`{task_name}`) that keeps running after you close this notebook.
 
-**What it runs:** Layer 1 for **GPT-6 Luna** on its **3,600 NuminaMath-1.5 targets** (`numina_hard`), the per-model
-lists made by `layer1_selection/` (MathLeap-Qwen-8B source shares of AIME 2026, OlympiadBench and Minerva; 30% core
-shared by the four models, 70% far apart; no target is a near-copy of a test or Layer-1 training question).
-{WORKERS} distributed workers, run ID `{RUN_ID}`, experiment `{EXPERIMENT}`: the trainsets experiment (zero-shot 3,
+**What it runs:** Layer 1 for **{run['label']}** on {what} = **{n_questions:,} questions**: the per-model lists made by
+`layer1_selection/` (MathLeap-Qwen-8B source shares of AIME 2026, OlympiadBench and Minerva for NuminaMath; 30% of every
+part is a core shared by the four models, 70% far apart; no target is a near-copy of another, of a test question or of a
+Layer-1 training question). Models: {roles}.
+{WORKERS} distributed workers, run ID `{run_id}`, experiment `{experiment}`: the trainsets experiment (zero-shot 3,
 one-shot 3, retrieval 3, mirror 5) **plus two-shot candidates**: Layer-1 grouping on, pairs of the 3 nearest retrieved
 samples (C(3,2) = 3 two-shot candidates). Corpus filter on; duplicate guard on for `numina_hard`, `gsm8k_train` and
 `math_train` (3% of the targets keep their copies on purpose).
 
 Cell 3 downloads **every** list (pinned to Hugging Face commit `{HF_REV[:8]}`): for each of the four models its
 NuminaMath-1.5 list (3,600) and its `gsm8k_train` / `math_train` lists (1,200 each), plus `selection_report.json`.
-`RUN_PARTS` in cell 3 chooses what this run uses (only `numina15` now).
+`RUN_MODEL` and `RUN_PARTS` in cell 3 choose what this run uses (`{run['list_model']}`: {', '.join(parts)}).
 
 **Before you run it**
 1. Cell 1: paste the Kaggle API key (`KAGGLE_API_TOKEN`) and your Hugging Face write token (`HF_TOKEN`), and choose
@@ -64,30 +99,33 @@ NuminaMath-1.5 list (3,600) and its `gsm8k_train` / `math_train` lists (1,200 ea
    newest log lines, cell 8 = the complete log saved to a file, cell 9 = download the run's files.
 """)
 
-# ---- cell 1 settings: worker range ----------------------------------------------------------------------------
-s = text(7)
-s = re.sub(r"^WORKER_ID = \d+\s+# .*$",
-           f"WORKER_ID = 0            # the distributed worker this task runs (0-{WORKERS - 1}); never the same one in two places at once",
-           s, count=1, flags=re.M)
-assert f"(0-{WORKERS - 1})" in s
-put(7, s)
+    # ---- cell 1 settings: worker range ------------------------------------------------------------------------
+    s = re.sub(r"^WORKER_ID = \d+\s+# .*$",
+               f"WORKER_ID = 0            # the distributed worker this task runs (0-{WORKERS - 1}); never the same one in two places at once",
+               text(7), count=1, flags=re.M)
+    assert f"(0-{WORKERS - 1})" in s
+    put(7, s)
 
-# ---- the task file ---------------------------------------------------------------------------------------------
-t = text(11)
-t = t.replace("bench-16-trainsets", TASK_NAME)
-t = sub(t, 'description="bench-16 training-set worker; results go to Hugging Face"',
-        f'description="Layer 1 on NuminaMath-1.5 hard questions (GPT-6 Luna, two-shot added) worker; results go to Hugging Face"')
-t = re.sub(r"^WORKER_ID = \d+", "WORKER_ID = 0", t, count=1, flags=re.M)
+    # ---- the task file -----------------------------------------------------------------------------------------
+    t = text(11)
+    t = t.replace("bench-16-trainsets", task_name)
+    t = sub(t, 'description="bench-16 training-set worker; results go to Hugging Face"',
+            f'description="Layer 1 ({run["label"]}, two-shot added) worker; results go to Hugging Face"')
+    t = re.sub(r"^WORKER_ID = \d+", "WORKER_ID = 0", t, count=1, flags=re.M)
+    # the run's model: the task is started for it (kaggle b t run -m ...)
+    t = sub(t, 'TARGET_MODEL = "openai/gpt-6-luna"', f'TARGET_MODEL = "{gen}"')
+    t = "\n".join(l.replace("openai/gpt-6-luna", gen) if l.startswith("#   kaggle b t") else l for l in t.split("\n"))
 
-old_hq = t[t.index("    # added by Claude: download the NuminaMath-1.5 hard-question list"):t.index("    # added by Claude: saved embeddings of the benchmark questions")]
-files_py = ",\n".join(
-    f'        "{m}": {{part: f"layer1_{m}_{{part}}_n{{n}}_{TAG}.json" for part, n in (("numina15", 3600), ("gsm8k_train", 1200), ("math_train", 1200))}}'
-    for m in MODELS)
-new_hq = f'''    # added by Claude: the per-model Layer-1 target lists (layer1_selection/), pinned to one Hugging Face commit.
+    old_hq = t[t.index("    # added by Claude: download the NuminaMath-1.5 hard-question list"):
+               t.index("    # added by Claude: saved embeddings of the benchmark questions")]
+    files_py = ",\n".join(
+        f'        "{m}": {{part: f"layer1_{m}_{{part}}_n{{n}}_{TAG}.json" for part, n in (("numina15", 3600), ("gsm8k_train", 1200), ("math_train", 1200))}}'
+        for m in LIST_MODELS)
+    new_hq = f'''    # added by Claude: the per-model Layer-1 target lists (layer1_selection/), pinned to one Hugging Face commit.
     # For each model: its NuminaMath-1.5 targets (row indices, the HARD_QUESTIONS_INDICES_PATH format) and its
     # gsm8k_train / math_train row ids (BENCHMARK_SAMPLE files). All are downloaded; RUN_MODEL and RUN_PARTS choose.
-    RUN_MODEL = "gpt-6-luna"     # whose lists this run uses: gpt-6-luna, claude-haiku-5-5, gemma-4-30b, gpt-oss-120b
-    RUN_PARTS = ["numina15"]     # this run: NuminaMath-1.5 only; later also "gsm8k_train", "math_train"
+    RUN_MODEL = "{run['list_model']}"     # whose lists this run uses: {', '.join(LIST_MODELS)}
+    RUN_PARTS = {json.dumps(parts)}     # numina15 (3,600), gsm8k_train (1,200), math_train (1,200)
     LAYER1_TARGETS_REVISION = "{HF_REV}"
     LAYER1_TARGETS_BASE = f"https://huggingface.co/datasets/mostafabehroozi/numinamath-2025/resolve/{{LAYER1_TARGETS_REVISION}}/layer1_targets"
     LAYER1_TARGETS_DIR = "/kaggle/working/data/layer1_targets"
@@ -115,22 +153,21 @@ new_hq = f'''    # added by Claude: the per-model Layer-1 target lists (layer1_s
     print("Layer-1 target lists downloaded to:", LAYER1_TARGETS_DIR, "| this run:", RUN_MODEL, RUN_PARTS)
 
 '''
-t = t.replace(old_hq, new_hq, 1)
-t = sub(t, "    import os\n    import requests\n", "    import json\n    import os\n    import requests\n")
+    t = t.replace(old_hq, new_hq, 1)
+    t = sub(t, "    import os\n    import requests\n", "    import json\n    import os\n    import requests\n")
 
-# CONFIG: targets, guard, distributed
-OLD_HQ_PATH = ('CONFIG["HARD_QUESTIONS_INDICES_PATH"] = "/kaggle/working/data/hard_questions_n2000_farthest_src-amc_aime20-'
-               'cn_contest10-aops_forum10-olympiads_ref7-number_theory3-cn_k1235-other15_seed42_20261119_023944.json"')
-line = next(l for l in t.splitlines() if l.strip().startswith(OLD_HQ_PATH))
-t = t.replace(line, '    CONFIG["HARD_QUESTIONS_INDICES_PATH"] = LAYER1_TARGET_PATHS[RUN_MODEL]["numina15"]  # changed by Claude: this model\'s 3,600 NuminaMath-1.5 targets (cell 3)', 1)
-line = next(l for l in t.splitlines() if "CONFIG['HARD_QUESTIONS_INDICES_PATH'] = \"/kaggle/working/data/hard_questions_n2000" in l)
-t = t.replace(line, '    CONFIG[\'HARD_QUESTIONS_INDICES_PATH\'] = LAYER1_TARGET_PATHS[RUN_MODEL]["numina15"]  # changed by Claude (cell 3)', 1)
+    OLD_HQ_PATH = ('CONFIG["HARD_QUESTIONS_INDICES_PATH"] = "/kaggle/working/data/hard_questions_n2000_farthest_src-amc_aime20-'
+                   'cn_contest10-aops_forum10-olympiads_ref7-number_theory3-cn_k1235-other15_seed42_20261119_023944.json"')
+    line = next(l for l in t.splitlines() if l.strip().startswith(OLD_HQ_PATH))
+    t = t.replace(line, '    CONFIG["HARD_QUESTIONS_INDICES_PATH"] = LAYER1_TARGET_PATHS[RUN_MODEL]["numina15"]  # changed by Claude: this model\'s 3,600 NuminaMath-1.5 targets (cell 3)', 1)
+    line = next(l for l in t.splitlines() if "CONFIG['HARD_QUESTIONS_INDICES_PATH'] = \"/kaggle/working/data/hard_questions_n2000" in l)
+    t = t.replace(line, '    CONFIG[\'HARD_QUESTIONS_INDICES_PATH\'] = LAYER1_TARGET_PATHS[RUN_MODEL]["numina15"]  # changed by Claude (cell 3)', 1)
 
-t = sub(t, '''    CONFIG["TARGET_BENCHMARK"] = "numina_hard"
+    t = sub(t, '''    CONFIG["TARGET_BENCHMARK"] = "numina_hard"
     CONFIG["TARGET_BENCHMARKS"] = ["gsm8k_train", "math_train"]
     #CONFIG["BENCHMARK_SAMPLE"] = {}   # AIME years: all 30 each (the default)
     CONFIG["BENCHMARK_SAMPLE_SEED"] = 42   # same seed = exactly the same 1,500 + 1,500 questions every time''',
-'''    CONFIG["TARGET_BENCHMARK"] = "numina_hard"
+    '''    CONFIG["TARGET_BENCHMARK"] = "numina_hard"
     # changed by Claude: the targets come from RUN_PARTS (cell 3): numina15 = numina_hard from this model's list;
     # gsm8k_train / math_train = exactly the rows of this model's lists (BENCHMARK_SAMPLE takes a row-id file).
     _PART_BENCHMARK = {"numina15": "numina_hard", "gsm8k_train": "gsm8k_train", "math_train": "math_train"}
@@ -148,21 +185,19 @@ t = sub(t, '''    CONFIG["TARGET_BENCHMARK"] = "numina_hard"
     # Layer-1 targets; its default leaves numina_hard out. DUPLICATE_GUARD_KEEP_FRACTION (3%) is left as it is.
     CONFIG["DUPLICATE_GUARD_BENCHMARKS"] = ["numina_hard", "gsm8k_train", "math_train"]''')
 
-t = sub(t, 'CONFIG["DISTRIBUTED_RUN_ID"] = "TrainSets_GSM_MATH_ZS3-1S3-R3-Mir5_gpt-6-luna_numina15"',
-        f'CONFIG["DISTRIBUTED_RUN_ID"] = "{RUN_ID}"')
-t = sub(t, 'CONFIG["DISTRIBUTED_WORKER_COUNT"] = 20', f'CONFIG["DISTRIBUTED_WORKER_COUNT"] = {WORKERS}')
+    t = sub(t, 'CONFIG["DISTRIBUTED_RUN_ID"] = "TrainSets_GSM_MATH_ZS3-1S3-R3-Mir5_gpt-6-luna_numina15"',
+            f'CONFIG["DISTRIBUTED_RUN_ID"] = "{run_id}"')
+    t = sub(t, 'CONFIG["DISTRIBUTED_WORKER_COUNT"] = 20', f'CONFIG["DISTRIBUTED_WORKER_COUNT"] = {WORKERS}')
 
-# the old 2,000-question file is no longer downloaded: drop it from both move lists
-old_move = ('            "/kaggle/working/hard_questions_n2000_farthest_src-amc_aime20-cn_contest10-aops_forum10-olympiads_ref7-'
-            'number_theory3-cn_k1235-other15_seed42_20261119_023944.json",')
-for l in [l for l in t.splitlines() if l.startswith(old_move)]:
-    t = t.replace(l + "\n", "", 1)
+    old_move = ('            "/kaggle/working/hard_questions_n2000_farthest_src-amc_aime20-cn_contest10-aops_forum10-olympiads_ref7-'
+                'number_theory3-cn_k1235-other15_seed42_20261119_023944.json",')
+    for l in [l for l in t.splitlines() if l.startswith(old_move)]:
+        t = t.replace(l + "\n", "", 1)
 
-# numina_hard targets are corpus rows: their vectors come from the corpus embedding file (no 8B model on CPU)
-anchor = "    # --- 3. Load Target Queries (Benchmarks) ---"
-t = sub(t, anchor, '''    # added by Claude: numina_hard targets are corpus rows, and their vectors are those rows of the corpus embedding
+    anchor = "    # --- 3. Load Target Queries (Benchmarks) ---"
+    t = sub(t, anchor, '''    # added by Claude: numina_hard targets are corpus rows, and their vectors are those rows of the corpus embedding
     # file (the same model and recipe). The saved benchmark folder holds only the old 2,000-row set, so without this
-    # every other target would load MathLeap-Qwen-8B on CPU (~77 s a question).
+    # every other target would load MathLeap-Qwen-8B on CPU (~77 s a question). gsm8k_train / math_train have saved vectors.
     if exemplar_data and hasattr(embedding_model, "vectors") and "numina_hard" in CONFIG["TARGET_BENCHMARKS"]:
         from src.query_embeddings import text_key
         _hq_rows = load_json(CONFIG["HARD_QUESTIONS_INDICES_PATH"]) or []
@@ -176,23 +211,42 @@ t = sub(t, anchor, '''    # added by Claude: numina_hard targets are corpus rows
 
 ''' + anchor)
 
-# the experiment: trainsets + two-shot candidates (Layer-1 grouping on), the only change
-t = sub(t, '"experiment_name": "allbenchmarks_Zshot3-1shot3-ret3-mir5_gpt-6-luna_numina15_2",',
-        f'"experiment_name": "{EXPERIMENT}",')
-t = sub(t, '''        # Layer 1 grouping: pairs of the 3 nearest retrieved samples (C(3,2) = 3)
+    # ---- the experiment: the run's model generates, GPT-6 Luna evaluates; two-shot candidates on ----------------
+    t = sub(t, '"experiment_name": "allbenchmarks_Zshot3-1shot3-ret3-mir5_gpt-6-luna_numina15_2",',
+            f'"experiment_name": "{experiment}",')
+    t = sub(t, '''        "KAGGLE_MODEL_NAME_ADAPTATION": "openai/gpt-6-luna",
+        "KAGGLE_MODEL_NAME_FINAL_SOLVER": "openai/gpt-6-luna",
+        "KAGGLE_MODEL_NAME_EVALUATOR": "openai/gpt-6-luna",
+        "KAGGLE_MODEL_NAME_SIMPLIFICATION": "openai/gpt-6-luna",''',
+            f'''        # generator = {gen}; the evaluator stays {EVALUATOR}
+        "KAGGLE_MODEL_NAME_ADAPTATION": "{gen}",
+        "KAGGLE_MODEL_NAME_FINAL_SOLVER": "{gen}",
+        "KAGGLE_MODEL_NAME_EVALUATOR": "{EVALUATOR}",
+        "KAGGLE_MODEL_NAME_SIMPLIFICATION": "{gen}",''')
+    by_model = {EVALUATOR: "none"}
+    by_model[gen] = run["effort"]
+    t = sub(t, '''        "KAGGLE_REASONING_EFFORT_BY_MODEL": {
+            "openai/gpt-6-luna": "none",
+        },''', '        "KAGGLE_REASONING_EFFORT_BY_MODEL": {\n' + "".join(
+        f'            "{m}": "{e}",\n' for m, e in by_model.items()) + '        },')
+    t = sub(t, '''        # Layer 1 grouping: pairs of the 3 nearest retrieved samples (C(3,2) = 3)
         "APPLY_LAYER1_GROUPING": False,''', '''        # Layer 1 grouping = the two-shot candidates: pairs of the 3 nearest retrieved samples (C(3,2) = 3).
-        # changed by Claude: on (was False): the only change to the trainsets experiment.
+        # changed by Claude: on (was False).
         "APPLY_LAYER1_GROUPING": True,''')
-t = sub(t, "    print(len(q), \"questions\")", "    print(len(q), \"questions\")\n    assert len(q) == 3600 * (\"numina15\" in RUN_PARTS) + 1200 * len([p for p in RUN_PARTS if p != \"numina15\"]), len(q)")
-assert "bench-16-trainsets" not in t and "hard_questions_n2000" not in t
-put(11, t)
+    t = sub(t, "    print(len(q), \"questions\")",
+            "    print(len(q), \"questions\")\n    assert len(q) == 3600 * (\"numina15\" in RUN_PARTS) + 1200 * len([p for p in RUN_PARTS if p != \"numina15\"]), len(q)")
+    assert "bench-16-trainsets" not in t and "hard_questions_n2000" not in t
+    put(11, t)
 
-for c in cells:
-    if c["cell_type"] == "code":
-        c["outputs"], c["execution_count"] = [], None
-# drop the trailing empty cells
-while cells and cells[-1]["cell_type"] == "code" and not "".join(cells[-1]["source"]).strip():
-    cells.pop()
-nb["metadata"].setdefault("kaggle", {}).update({"accelerator": "none", "isInternetEnabled": True, "isGpuEnabled": False})
-open(OUT, "w", encoding="utf-8").write(json.dumps(nb, indent=1, ensure_ascii=False))
-print("wrote", OUT, len(cells), "cells")
+    for c in cells:
+        if c["cell_type"] == "code":
+            c["outputs"], c["execution_count"] = [], None
+    while cells and cells[-1]["cell_type"] == "code" and not "".join(cells[-1]["source"]).strip():
+        cells.pop()
+    nb["metadata"].setdefault("kaggle", {}).update({"accelerator": "none", "isInternetEnabled": True, "isGpuEnabled": False})
+    open(out_path, "w", encoding="utf-8").write(json.dumps(nb, indent=1, ensure_ascii=False))
+    return {"task": task_name, "run_id": run_id, "experiment": experiment, "questions": n_questions}
+
+
+if __name__ == "__main__":
+    print(build(sys.argv[1], sys.argv[2], sys.argv[3]))
