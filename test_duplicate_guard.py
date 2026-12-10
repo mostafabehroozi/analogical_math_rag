@@ -186,6 +186,17 @@ class RetrievalTest(unittest.TestCase):
         self.assertEqual(result["duplicate_guard"]["mode"], "keep")
         self.assertEqual([bool(c) for c in result["duplicate_guard"]["retrieved_copies"]], [True, True, False])
 
+    def test_numina_hard_targets_can_be_guarded(self):
+        # A numina_hard target is a corpus row; its exact row is hidden by the filter, and with numina_hard in
+        # DUPLICATE_GUARD_BENCHMARKS its reworded copy (row 2) is blocked too.
+        data = corpus_data()
+        config = {"TARGET_BENCHMARKS": ["numina_hard"], "HARD_QUESTIONS_INDICES_PATH": "x.json",
+                  "EXEMPLAR_CORPUS": "NuminaMath-1.5", "CORPUS_FILTER_ENABLED": True,
+                  "DUPLICATE_GUARD_BENCHMARKS": ["numina_hard"], "DUPLICATE_GUARD_KEEP_FRACTION": 0.0}
+        load_target_benchmarks(config, data, load_json_fn=lambda p: [0], load_dataset_fn=fake_load_dataset)
+        self.assertEqual(data["question_to_index"].duplicate_guard.mode_for(TARGET), "block")
+        self.assertEqual(self.retrieve(data)["retrieved_indices"], [3, 4, 5])
+
     def test_hidden_rows_stay_hidden_in_keep_mode(self):
         data = corpus_data()
         data["corpus_filter"].reasons[2] = cf.SYNTHETIC
@@ -313,6 +324,51 @@ class BenchmarkTest(unittest.TestCase):
             {"TARGET_BENCHMARK": "gsm8k_train", "BENCHMARK_SAMPLE": {"gsm8k_train": 20}, "BENCHMARK_MAX_QUESTIONS": 5},
             {}, load_json_fn=lambda p: None, load_dataset_fn=fake_load_dataset)
         self.assertEqual(len(questions), 5)
+
+    def test_row_id_list_selects_exactly_those_rows_in_order(self):
+        from src import benchmark_data
+        with tempfile.TemporaryDirectory() as folder:
+            ids_path = os.path.join(folder, "layer1_m_gsm8k_train.json")
+            with open(ids_path, "w") as handle:
+                json.dump([7, 3, 25, 0], handle)
+            path = os.path.join(folder, "target_selection.json")
+            config = {"TARGET_BENCHMARKS": ["gsm8k_train", "math_train"],
+                      "BENCHMARK_SAMPLE": {"gsm8k_train": ids_path, "math_train": [1, 2]},
+                      "TARGET_SELECTION_PATH": path}
+            questions, _, names = load_target_benchmarks(config, corpus_data(), load_json_fn=lambda p: None,
+                                                         load_dataset_fn=fake_load_dataset)
+            self.assertEqual([q.strip() for q, n in zip(questions, names) if n == "gsm8k_train"],
+                             [f"train question {i}" for i in (7, 3, 25, 0)])
+            self.assertEqual(names.count("math_train"), 2)
+            saved = json.load(open(path, encoding="utf-8"))["current"]["benchmarks"]
+            self.assertEqual(saved["gsm8k_train"]["ids"], [7, 3, 25, 0])
+            self.assertEqual(saved["gsm8k_train"]["sample"]["ids_from"], ids_path)
+            self.assertEqual(saved["gsm8k_train"]["sample"]["count"], 4)
+            self.assertEqual(saved["math_train"]["sample"]["ids_from"], "list")
+            # The same file name with other ids is other settings: the old selection goes to history.
+            benchmark_data._ID_LIST_CACHE.clear()
+            with open(ids_path, "w") as handle:
+                json.dump([8, 9], handle)
+            load_target_benchmarks(config, corpus_data(), load_json_fn=lambda p: None, load_dataset_fn=fake_load_dataset)
+            self.assertEqual(len(json.load(open(path, encoding="utf-8"))["history"]), 1)
+        benchmark_data._ID_LIST_CACHE.clear()
+
+    def test_bad_row_id_lists_are_refused(self):
+        def load(sample, name="gsm8k_train"):
+            return load_target_benchmarks({"TARGET_BENCHMARKS": [name], "BENCHMARK_SAMPLE": {name: sample},
+                                           "HARD_QUESTIONS_INDICES_PATH": "x.json"},
+                                          {}, load_json_fn=lambda p: [0, 1], load_dataset_fn=fake_load_dataset)
+        for bad in ([], [1, 1], [True], [-1], [400], [1.0]):
+            with self.assertRaises(ValueError, msg=bad):
+                load(bad)
+        with self.assertRaises(FileNotFoundError):
+            load("missing_file.json")
+        with self.assertRaises(ValueError):
+            load("https://example.com/ids.json")
+        with self.assertRaises(ValueError):
+            load([0, 1], name="numina_hard")
+        self.assertEqual(benchmark_sample_size([4, 5, 6], 10), 3)
+        self.assertEqual(select_positions("x", 10, [9, 2], 1), [9, 2])
 
     def test_unknown_sample_name_is_refused(self):
         with self.assertRaises(ValueError):

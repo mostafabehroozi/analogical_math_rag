@@ -28,6 +28,10 @@ CONFIG = {
     # How much of each benchmark to use, picked at random (default: all of it), e.g.
     # {"gsm8k_train": 0.15, "math_train": 200, "numina_hard": "50%"}: a share in (0, 1],
     # a count, a "15%" string or "all". The same settings always pick the same questions.
+    # Or exactly the rows of a list: a JSON file of row ids (local path, or a Hugging Face
+    # ".../resolve/<revision>/<file>.json" URL) or the list itself, run in its order, e.g.
+    # {"gsm8k_train": "layer1_gpt-6-luna_gsm8k_train_n1200_....json"} (layer1_selection/README.md).
+    # Not for numina_hard: its rows come from HARD_QUESTIONS_INDICES_PATH.
     "BENCHMARK_SAMPLE": {},
     "BENCHMARK_SAMPLE_SEED": 42,
     # The picked questions (dataset row ids, question sha1s, and which ones may retrieve

@@ -230,7 +230,8 @@ def _sample_settings(config: Mapping[str, Any]) -> Tuple[Dict[str, Any], int]:
     """Validated ``BENCHMARK_SAMPLE`` ({benchmark: share or count}) and ``BENCHMARK_SAMPLE_SEED``."""
     samples = config.get("BENCHMARK_SAMPLE") or {}
     if not isinstance(samples, Mapping):
-        raise ValueError("BENCHMARK_SAMPLE must be a dict {benchmark name: share (0-1], count, '15%' or 'all'}.")
+        raise ValueError("BENCHMARK_SAMPLE must be a dict {benchmark name: share (0-1], count, '15%', 'all', "
+                         "or a JSON file / list of row ids}.")
     out: Dict[str, Any] = {}
     for raw_name, value in samples.items():
         name = normalize_benchmark_name(raw_name)
@@ -244,14 +245,85 @@ def _sample_settings(config: Mapping[str, Any]) -> Tuple[Dict[str, Any], int]:
     return out, seed
 
 
+_HF_RESOLVE_URL = re.compile(r"^https://huggingface\.co/datasets/([^/]+/[^/]+)/resolve/([^/]+)/(.+)$")
+_ID_LIST_CACHE: Dict[str, List[int]] = {}
+
+
+def is_id_list_sample(sample: Any) -> bool:
+    """Whether a ``BENCHMARK_SAMPLE`` value names exact rows instead of a share or count.
+
+    Such a value is a list of row ids, a path to a JSON file holding one, or a Hugging Face
+    dataset ``.../resolve/<revision>/<file>.json`` URL of one (layer1_selection/ writes these files).
+    """
+    if isinstance(sample, (list, tuple)):
+        return True
+    if not isinstance(sample, str):
+        return False
+    text = sample.strip()
+    return text.lower().endswith(".json") or text.startswith("https://")
+
+
+def load_sample_ids(sample: Any, benchmark_name: str = "") -> List[int]:
+    """The row ids an id-list ``BENCHMARK_SAMPLE`` value names, in its own order (checked: ints, no repeats)."""
+    label = f"BENCHMARK_SAMPLE[{benchmark_name!r}]" if benchmark_name else "BENCHMARK_SAMPLE value"
+    if isinstance(sample, (list, tuple)):
+        raw: Any = list(sample)
+    else:
+        text = str(sample).strip()
+        if text not in _ID_LIST_CACHE:
+            match = _HF_RESOLVE_URL.match(text)
+            if match:
+                from huggingface_hub import hf_hub_download
+
+                path = hf_hub_download(match.group(1), match.group(3), repo_type="dataset", revision=match.group(2))
+            elif text.startswith("https://"):
+                raise ValueError(f"{label}: only Hugging Face dataset '.../resolve/<revision>/<file>.json' URLs "
+                                 f"can be read, got {text!r}.")
+            else:
+                path = text
+            if not os.path.exists(path):
+                raise FileNotFoundError(f"{label} points to a missing row-id file: {path}")
+            with open(path, encoding="utf-8") as handle:
+                _ID_LIST_CACHE[text] = json.load(handle)
+        raw = _ID_LIST_CACHE[text]
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"{label} must name a non-empty JSON list of row ids.")
+    bad = [value for value in raw if isinstance(value, bool) or not isinstance(value, int) or value < 0]
+    if bad:
+        raise ValueError(f"{label}: row ids must be non-negative integers, got {bad[:5]}.")
+    if len(set(raw)) != len(raw):
+        raise ValueError(f"{label}: the row-id list repeats ids.")
+    return [int(value) for value in raw]
+
+
+def sample_record(sample: Any) -> Any:
+    """How a ``BENCHMARK_SAMPLE`` value is recorded in the target selection file.
+
+    An id list is recorded by where it came from, its length and a hash of the ids, so the same
+    file with other contents counts as other settings (and a changed list under one name is seen).
+    """
+    if not is_id_list_sample(sample):
+        return sample
+    ids = load_sample_ids(sample)
+    return {"ids_from": "list" if isinstance(sample, (list, tuple)) else str(sample).strip(), "count": len(ids),
+            "ids_sha1": hashlib.sha1(json.dumps(ids).encode("utf-8")).hexdigest()}
+
+
 def benchmark_sample_size(sample: Any, total: int, benchmark_name: str = "") -> int:
     """How many of ``total`` questions a ``BENCHMARK_SAMPLE`` value selects.
 
     None, ``"all"``, ``1.0`` and ``"100%"`` select everything; a float in (0, 1) or a
     ``"15%"`` string is a share (rounded, at least one question); an int is a count
-    (a count above ``total`` selects everything).
+    (a count above ``total`` selects everything); an id list (:func:`is_id_list_sample`)
+    selects exactly its rows.
     """
     label = f"BENCHMARK_SAMPLE[{benchmark_name!r}]" if benchmark_name else "BENCHMARK_SAMPLE value"
+    if is_id_list_sample(sample):
+        ids = load_sample_ids(sample, benchmark_name)
+        outside = [i for i in ids if i >= total]
+        if outside:
+            raise ValueError(f"{label}: row ids {outside[:5]} are outside the benchmark's {total} rows.")
+        return len(ids)
     if sample is None or (isinstance(sample, str) and sample.strip().lower() == "all"):
         return total
     if isinstance(sample, str):
@@ -274,8 +346,13 @@ def benchmark_sample_size(sample: Any, total: int, benchmark_name: str = "") -> 
 
 
 def select_positions(benchmark_name: str, total: int, sample: Any, seed: int) -> List[int]:
-    """The positions (in dataset order) of the randomly selected questions; the same for the same inputs."""
+    """The positions of the selected questions; the same for the same inputs.
+
+    Random picks come in dataset order; an id list's rows come in the list's own order.
+    """
     size = benchmark_sample_size(sample, total, benchmark_name)
+    if is_id_list_sample(sample):
+        return load_sample_ids(sample, benchmark_name)
     if size >= total:
         return list(range(total))
     return sorted(random.Random(f"select:{benchmark_name}:{seed}").sample(range(total), size))
@@ -374,6 +451,9 @@ def load_target_benchmarks(
                 f", AIME {spec['aime_year']})" if "aime_year" in spec else ")")
             revision = spec.get("revision")
         else:  # ``selected_benchmark_names`` restricts this to numina_hard.
+            if is_id_list_sample(samples.get(name)):
+                raise ValueError("BENCHMARK_SAMPLE['numina_hard'] cannot be a row-id list: numina_hard's rows are "
+                                 "chosen by HARD_QUESTIONS_INDICES_PATH (put the index file there).")
             indices_path = config.get("HARD_QUESTIONS_INDICES_PATH")
             if not indices_path:
                 raise ValueError("HARD_QUESTIONS_INDICES_PATH is not set; numina_hard needs it.")
@@ -427,7 +507,7 @@ def load_target_benchmarks(
         positions = select_positions(name, total, samples.get(name), seed)
         blocks.append({
             "name": name, "source": source, "revision": revision, "total": total,
-            "sample": samples.get(name, "all"), "positions": positions,
+            "sample": sample_record(samples.get(name, "all")), "positions": positions,
             "questions": [questions[i] for i in positions],
             "ground_truths": [ground_truths[i] for i in positions],
             "ids": [ids[i] for i in positions],
