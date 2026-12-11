@@ -28,7 +28,7 @@ Four Layer-1 models (`gpt-6-luna`, `claude-haiku-5-5`, `gemma-4-30b`, `gpt-oss-1
    other numbers ("a train travels 360 miles..." / "a plane travels 1200 miles...") has text 0.91 at cosine 0.77.
    Every row whose cosine passes the lower bound gets the exact text test, so no pair is missed for lying outside a
    top-k list.
-6. **Pool.** The hard-question notebook's rules (corpus filter, valid problem and solution, gradable final answer,
+6. **Pool.** The hard-question notebook's rules (corpus filter, valid problem and solution, a non-empty solution text (the target's ground truth), gradable final answer,
    multiple choice only from amc_aime, >= 40 characters), no near-copy of ANY test or Layer-1 training question, and
    minus each source's 1% most isolated rows (`isolation_mask`), which a farthest search would otherwise pick first.
    During the selection every pick rules out its own near-copies for all four models (`conflicts`), so no two picks
@@ -58,7 +58,7 @@ does (AIME 2026 #1); set it to 0 for no copy at all.
 ## Using the files (one model)
 
 ```python
-BASE = "https://huggingface.co/datasets/mostafabehroozi/numinamath-2025/resolve/b3a2045e9cee524d4f5270b3b7f30ab436c0adff/layer1_targets/"
+BASE = "https://huggingface.co/datasets/mostafabehroozi/numinamath-2025/resolve/4d0dfbb1bdf262ea96de5b6a015b995a739dac60/layer1_targets/"
 MODEL = "gpt-6-luna"
 TAG = "mathleap_core30_seed42"
 CONFIG["TARGET_BENCHMARKS"] = ["numina_hard", "gsm8k_train", "math_train"]

@@ -11,7 +11,7 @@ import json
 import re
 import sys
 
-HF_REV = "b3a2045e9cee524d4f5270b3b7f30ab436c0adff"   # layer1_targets v2 (one exact near-copy rule)
+HF_REV = "4d0dfbb1bdf262ea96de5b6a015b995a739dac60"   # layer1_targets v3 (every NuminaMath target has a solution)
 LIST_MODELS = ["gpt-6-luna", "claude-haiku-5-5", "gemma-4-30b", "gpt-oss-120b"]   # the names in the list files
 TAG = "mathleap_core30_seed42"
 EVALUATOR = "openai/gpt-6-luna"

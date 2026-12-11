@@ -48,7 +48,8 @@ similarity >= 0.55 with MathLeap cosine >= 0.80, or text >= 0.85 with cosine >= 
 problems that share LaTeX; cosine alone cannot tell a copy from a related problem.
 
 **Rows that can be picked** (NuminaMath-1.5): the hard-question notebook's rules (corpus filter, valid problem and
-solution, math word problem with a final answer, multiple choice only from amc_aime, >= 40 characters), no near-copy of
+solution, a non-empty solution text (the target's ground truth), math word problem with a final answer, multiple
+choice only from amc_aime, >= 40 characters), no near-copy of
 ANY test or Layer-1 training question, minus each source's 1% most isolated rows (outliers a farthest search would grab
 first). `gsm8k_train` / `math_train`: one row per text, no near-copy of a test question, nor of the other set's picks.
 Every pick rules out its own near-copies for all four models, so no two picks are copies.
@@ -151,6 +152,9 @@ valid = ((meta["problem_is_valid"] == "Yes") & (meta["solution_is_valid"] == "Ye
 gradable = (((qtype == "math-word-problem") | ((qtype == "MCQ") & pd.Series(src).isin(MCQ_SOURCES)))
             & ~answer.isin(NO_ANSWER)).to_numpy()
 long_enough = (meta["problem"].fillna("").str.strip().str.len() >= MIN_PROBLEM_CHARS).to_numpy()
+# A numina_hard target's ground truth is its solution: Layer 1 (its grouping, the distributed manifest) refuses an
+# empty one, so a row without a solution text can never be a target.
+has_solution = np.array([bool(s_ and str(s_).strip()) for s_ in dataset["solution"]], dtype=bool)
 
 GUARD_TEXTS = benchmark_question_texts(GUARD_BENCHMARKS)
 key_copy = np.zeros(len(meta), dtype=bool)
@@ -161,7 +165,7 @@ for name, questions in GUARD_TEXTS.items():
     key_copy[rows] = True
     KEY_COPIES[name] = {"questions": len(questions), "with_key_copies": int(sum(h.size > 0 for h in hits)),
                         "corpus_rows": int(rows.size)}
-eligible = usable & valid & gradable & long_enough & ~key_copy
+eligible = usable & valid & gradable & long_enough & has_solution & ~key_copy
 print(f"loaded in {time.time() - t0:.0f}s; usable {usable.sum():,}, eligible {eligible.sum():,}")
 print(json.dumps(KEY_COPIES))
 ''')
@@ -431,6 +435,7 @@ for m in MODELS:
     rows = NUMINA_CORE + NUMINA_OWN[m]
     assert len(rows) == len(set(rows)) == sum(TOTALS.values()), m
     assert usable[rows].all() and eligible[rows].all() and not near_copy[rows].any(), m
+    assert has_solution[rows].all(), f"{m}: a NuminaMath target has no solution (Layer 1 refuses an empty ground truth)"
     counts = pd.Series(src[rows]).value_counts().to_dict()
     assert counts == {s: n for s, n in TOTALS.items() if n}, (m, counts)
     for other in MODELS:
@@ -445,9 +450,12 @@ for m in MODELS:
 all_rows = NUMINA_CORE + [r for m in MODELS for r in NUMINA_OWN[m]]
 CHECKS["numina"]["all_picks"] = {"distinct": len(set(all_rows)), "nn_cosine_mean": float(nn_corpus(all_rows).mean()),
                                  "random_nn_cosine_mean": float(nn_corpus(random_like(all_rows)).mean())}
+from src.benchmark_data import load_huggingface_benchmark
 for name, t in TRAIN.items():
+    _, train_truths = load_huggingface_benchmark(name)
     where = {int(i): k for k, i in enumerate(t["ids"])}
     for m in MODELS:
+        assert all(str(train_truths[r]).strip() for r in t["core"] + t["own"][m]), f"{name}: an empty ground truth"
         rows = t["core"] + t["own"][m]
         assert len(rows) == len(set(rows)) == PER_BENCHMARK
     rand = list(rng.choice(len(t["ids"]), PER_BENCHMARK, replace=False))
@@ -491,6 +499,7 @@ REPORT = {
                  "copy_rule": sc.COPY_RULE, "corpus_filter": corpus_filter.signature},
     "question_vectors": QSOURCE, "corpus_embeddings": {k: source[k] for k in ("repo_id", "revision", "filename", "sha256")},
     "eligibility": {"rows": int(len(meta)), "usable": int(usable.sum()), "eligible": int(eligible.sum()),
+                    "no_solution_rows": int((~has_solution).sum()),
                     "key_copies": KEY_COPIES, "near_copy_rows": NEAR_COPIES,
                     "candidates_in_quota_sources": int(candidates_mask.sum()), "isolated_removed": int((~keep).sum()),
                     "copies_ruled_out_by_picks": RULED_OUT,
