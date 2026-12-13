@@ -435,7 +435,7 @@ def load_target_benchmarks(
     duplicate guard for the training benchmarks (src/duplicate_guard.py) is put
     on its question index, where every retrieval call finds it.
     """
-    from src.duplicate_guard import attach_duplicate_guard, build_duplicate_guard, guard_settings
+    from src.duplicate_guard import attach_duplicate_guard, build_duplicate_guard, guard_settings, keep_fraction_for
 
     names = selected_benchmark_names(config)
     combined_mode = bool(config.get("TARGET_BENCHMARKS"))
@@ -536,8 +536,9 @@ def load_target_benchmarks(
     }
     for block in blocks:
         guarded = guard["enabled"] and block["name"] in guard["benchmarks"]
+        keep_fraction = keep_fraction_for(block["name"], guard) if guarded else None
         allowed = duplicates_allowed_positions(block["name"], range(len(block["questions"])),
-                                               guard["keep_fraction"], seed) if guarded else []
+                                               keep_fraction, seed) if guarded else []
         keep_texts.extend(block["questions"][i] for i in allowed)
         record["benchmarks"][block["name"]] = {
             "source": block["source"], "revision": block["revision"], "total": block["total"],
@@ -546,7 +547,7 @@ def load_target_benchmarks(
             "ids": block["ids"],
             "question_sha1": [_question_sha1(text) for text in block["questions"]],
             "duplicate_guard": "block" if guarded else "off",
-            "duplicate_guard_keep_fraction": guard["keep_fraction"] if guarded else None,
+            "duplicate_guard_keep_fraction": keep_fraction,
             "duplicates_allowed_ids": [block["ids"][i] for i in allowed],
         }
 

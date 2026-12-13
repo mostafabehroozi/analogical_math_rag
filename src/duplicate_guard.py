@@ -29,7 +29,9 @@ far as the two tests below can tell:
   cosines are compressed into 0.93-0.99).
 
 A small random share of each guarded benchmark's questions
-(``DUPLICATE_GUARD_KEEP_FRACTION``, 3% by default) is left unguarded on purpose:
+(``DUPLICATE_GUARD_KEEP_FRACTION``, 3% by default; a ``{benchmark: share}`` dict
+gives each benchmark its own share and 0 to a guarded benchmark it does not name,
+e.g. training sets at 3% and test sets at 0) is left unguarded on purpose:
 for them even the corpus filter's own target-copy block and the exact-text
 self-match are lifted, so later training also sees questions whose copy is in the
 retrieval pool, as a test question sometimes has (AIME 2026 #1). Hidden rows
@@ -125,8 +127,19 @@ def guard_settings(config: Mapping[str, Any]) -> Dict[str, Any]:
     if isinstance(text_threshold, bool) or not isinstance(text_threshold, (int, float)) or not 0 < text_threshold <= 1:
         raise ValueError(f"DUPLICATE_GUARD_TEXT_THRESHOLD must be in (0, 1], got {text_threshold!r}.")
     keep = config.get("DUPLICATE_GUARD_KEEP_FRACTION", DEFAULT_KEEP_FRACTION)
-    if isinstance(keep, bool) or not isinstance(keep, (int, float)) or not 0 <= keep < 1:
-        raise ValueError(f"DUPLICATE_GUARD_KEEP_FRACTION must be in [0, 1), got {keep!r}.")
+
+    def _checked_share(value: Any, label: str) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < 1:
+            raise ValueError(f"{label} must be in [0, 1), got {value!r}.")
+        return float(value)
+
+    if isinstance(keep, Mapping):
+        # {benchmark: share}: a guarded benchmark the dict does not name keeps no copies (share 0),
+        # so test sets guarded next to training sets never leak a copy by default.
+        keep = {str(name).strip().lower(): _checked_share(value, f"DUPLICATE_GUARD_KEEP_FRACTION[{name!r}]")
+                for name, value in keep.items()}
+    else:
+        keep = _checked_share(keep, "DUPLICATE_GUARD_KEEP_FRACTION")
     cosine = config.get("DUPLICATE_GUARD_COSINE_THRESHOLDS")
     if cosine is not None and cosine != TEST_SET_MAX and not isinstance(cosine, Mapping):
         raise ValueError("DUPLICATE_GUARD_COSINE_THRESHOLDS must be None, 'test_set_max' or "
@@ -135,8 +148,20 @@ def guard_settings(config: Mapping[str, Any]) -> Dict[str, Any]:
         if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= 1.0001):
             raise ValueError(f"DUPLICATE_GUARD_COSINE_THRESHOLDS[{key!r}] must be None or in (0, 1], got {value!r}.")
     return {"enabled": enabled, "benchmarks": names, "text_threshold": float(text_threshold),
-            "keep_fraction": float(keep),
+            "keep_fraction": keep,
             "cosine": dict(cosine) if isinstance(cosine, Mapping) else cosine}
+
+
+def keep_fraction_for(benchmark: str, settings: Mapping[str, Any]) -> float:
+    """The share of ``benchmark``'s questions that keep their copies (a :func:`guard_settings` result).
+
+    A single number applies to every guarded benchmark; a ``{benchmark: share}`` dict gives each its own
+    share, and a benchmark it does not name gets 0.
+    """
+    keep = settings["keep_fraction"]
+    if isinstance(keep, Mapping):
+        return float(keep.get(str(benchmark).strip().lower(), 0.0))
+    return float(keep)
 
 
 def cosine_threshold_for(benchmark: str, config: Mapping[str, Any]) -> Optional[float]:

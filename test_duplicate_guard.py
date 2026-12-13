@@ -299,6 +299,37 @@ class BenchmarkTest(unittest.TestCase):
                                    load_dataset_fn=fake_load_dataset)
             self.assertEqual(len(json.load(open(path, encoding="utf-8"))["history"]), 1)
 
+    def test_per_benchmark_keep_fraction(self):
+        # Training sets keep copies for 10% of their questions; aime23 (a test set here) is guarded but not
+        # named, so it keeps none.
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "target_selection.json")
+            config = {"TARGET_BENCHMARKS": ["aime23", "gsm8k_train", "math_train"],
+                      "BENCHMARK_SAMPLE": {"gsm8k_train": 0.25, "math_train": 10},
+                      "DUPLICATE_GUARD_BENCHMARKS": ["aime23", "gsm8k_train", "math_train"],
+                      "DUPLICATE_GUARD_KEEP_FRACTION": {"GSM8K_train": 0.1, "math_train": 0.1},
+                      "TARGET_SELECTION_PATH": path}
+            data = corpus_data()
+            questions, _, names = load_target_benchmarks(config, data, load_json_fn=lambda p: None,
+                                                         load_dataset_fn=fake_load_dataset)
+            saved = json.load(open(path, encoding="utf-8"))["current"]["benchmarks"]
+            self.assertEqual(saved["aime23"]["duplicates_allowed_ids"], [])
+            self.assertEqual(saved["aime23"]["duplicate_guard_keep_fraction"], 0.0)
+            self.assertEqual(len(saved["gsm8k_train"]["duplicates_allowed_ids"]), 1)
+            self.assertEqual(saved["math_train"]["duplicate_guard_keep_fraction"], 0.1)
+            guard = data["question_to_index"].duplicate_guard
+            for question, name in zip(questions, names):
+                if name == "aime23":
+                    self.assertEqual(guard.mode_for(question), "block")
+            self.assertEqual(sum(mode == "keep" for mode in guard.modes.values()), 2)
+        settings = dg.guard_settings({"DUPLICATE_GUARD_KEEP_FRACTION": {"Math_Train": 0.03}})
+        self.assertEqual(dg.keep_fraction_for("math_train", settings), 0.03)
+        self.assertEqual(dg.keep_fraction_for("olympiadbench", settings), 0.0)
+        self.assertEqual(dg.keep_fraction_for("aime25", dg.guard_settings({})), dg.DEFAULT_KEEP_FRACTION)
+        for bad in ({"math_train": 1.0}, {"math_train": True}, {"math_train": "3%"}):
+            with self.assertRaises(ValueError, msg=bad):
+                dg.guard_settings({"DUPLICATE_GUARD_KEEP_FRACTION": bad})
+
     def test_changed_questions_under_the_same_settings_stop_the_run(self):
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "sel.json")
