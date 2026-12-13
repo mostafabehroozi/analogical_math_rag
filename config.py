@@ -18,8 +18,8 @@ CONFIG = {
     # Test sets: "numina_hard", "math500", "gsm8k", "aime25", "aime26", "minerva_math" (272 MIT OCW
     # problems) and "olympiadbench" (the 674 text-only English math competition problems, OE_TO_maths_en_COMP).
     # Layer-1 training sets: "gsm8k_train" (7,473), "math_train" (7,500), "aime22", "aime23",
-    # "aime24" (30 each). NuminaMath holds copies of all training sets; the duplicate guard
-    # below keeps a training question from retrieving its own copy.
+    # "aime24" (30 each; they can also be used as test sets). NuminaMath holds copies of all
+    # training sets; the duplicate guard below keeps a target from retrieving its own copy.
     "TARGET_BENCHMARK": "numina_hard",
     # Optional ordered combined selection. A non-empty list overrides the
     # scalar setting and intentionally ignores BENCHMARK_MAX_QUESTIONS.
@@ -54,6 +54,9 @@ CONFIG = {
     "DUPLICATE_GUARD_COSINE_THRESHOLDS": None,
     # This share of each guarded benchmark's questions keeps its copies retrievable, so
     # later training also sees questions whose copy is in the pool (0 = guard every one).
+    # One number for every guarded benchmark, or {benchmark: share}: a guarded benchmark the
+    # dict does not name keeps 0, e.g. {"numina_hard": 0.03, "gsm8k_train": 0.03,
+    # "math_train": 0.03} with the test sets also in DUPLICATE_GUARD_BENCHMARKS.
     "DUPLICATE_GUARD_KEEP_FRACTION": 0.03,
     # Execution Mode
     "OFFLINE_MODE": True,  # Set to False for Kaggle/online execution

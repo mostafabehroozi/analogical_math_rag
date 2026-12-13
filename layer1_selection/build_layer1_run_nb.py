@@ -4,8 +4,9 @@
 
 <run> is a key of RUNS: luna, haiku, gemma, gptoss. Each run takes its model's lists (layer1_targets/ on Hugging Face)
 and the trainsets experiment with two-shot candidates added (Layer-1 grouping: pairs of the 3 nearest retrieved
-samples), 5 distributed workers. The generator (adaptation, solver, simplification) is the run's model; the evaluator
-stays GPT-6 Luna in every run.
+samples). The generator (adaptation, solver, simplification) is the run's model; the evaluator stays GPT-6 Luna in
+every run. Haiku, Gemma and GPT-OSS also run every question of the paper's test sets (TEST_PARTS) in the same run,
+8 workers; the duplicate guard covers every target, and only the training targets keep 3% of their copies.
 """
 import json
 import re
@@ -15,8 +16,17 @@ HF_REV = "4d0dfbb1bdf262ea96de5b6a015b995a739dac60"   # layer1_targets v3 (every
 LIST_MODELS = ["gpt-6-luna", "claude-haiku-5-5", "gemma-4-30b", "gpt-oss-120b"]   # the names in the list files
 TAG = "mathleap_core30_seed42"
 EVALUATOR = "openai/gpt-6-luna"
-WORKERS = 5
-ALL_PARTS = ["numina15", "gsm8k_train", "math_train"]
+TRAIN_PARTS = ["numina15", "gsm8k_train", "math_train"]
+# The paper's test sets, every question (loaded by src/benchmark_data.py, saved vectors in BENCHMARK_EMBEDDINGS_REV).
+TEST_PARTS = ["aime22", "aime23", "aime24", "aime25", "aime26", "math500", "gsm8k", "minerva_math", "olympiadbench"]
+ALL_PARTS = TRAIN_PARTS + TEST_PARTS
+PART_QUESTIONS = {"numina15": 3600, "gsm8k_train": 1200, "math_train": 1200,
+                  "aime22": 30, "aime23": 30, "aime24": 30, "aime25": 30, "aime26": 30,
+                  "math500": 500, "gsm8k": 1319, "minerva_math": 272, "olympiadbench": 674}
+TRAIN_KEEP_FRACTION = 0.03   # training targets that keep their copies on purpose; test questions never do
+# numinamath-2025 commit whose benchmark_embeddings/ hold every benchmark above (Minerva / OlympiadBench added)
+BENCHMARK_EMBEDDINGS_REV = "bca408b7b5bb7aa5b7da9f3fa1cc4fb77c8e7895"
+OLD_BENCHMARK_EMBEDDINGS_REV = "d8e28a4b5bcad5b7dfac78f3bb13f90901f9dd03"
 
 
 def _names(short, parts):
@@ -25,21 +35,26 @@ def _names(short, parts):
         return (f"bench-16-layer1-numina-{short.split('-')[-1]}",
                 f"Layer1_Numina3600_ZS3-1S3-2Stop3-R3-Mir5_{short}_mathleap",
                 f"numina15hard3600_Zshot3-1shot3-2shot3-ret3-mir5_{short}_mathleap")
+    if parts == TRAIN_PARTS:   # the training-only run of the first notebooks
+        return (f"bench-16-layer1-{short}",
+                f"Layer1_Numina3600-GSM1200-MATH1200_ZS3-1S3-2Stop3-R3-Mir5_{short}_eval-gpt-6-luna_mathleap",
+                f"numina3600-gsm1200-math1200_Zshot3-1shot3-2shot3-ret3-mir5_{short}_eval-gpt-6-luna_mathleap")
+    assert parts == ALL_PARTS, parts
     return (f"bench-16-layer1-{short}",
-            f"Layer1_Numina3600-GSM1200-MATH1200_ZS3-1S3-2Stop3-R3-Mir5_{short}_eval-gpt-6-luna_mathleap",
-            f"numina3600-gsm1200-math1200_Zshot3-1shot3-2shot3-ret3-mir5_{short}_eval-gpt-6-luna_mathleap")
+            f"Layer1_Numina3600-GSM1200-MATH1200-TestSets2915_ZS3-1S3-2Stop3-R3-Mir5_{short}_eval-gpt-6-luna_mathleap",
+            f"numina3600-gsm1200-math1200-testsets2915_Zshot3-1shot3-2shot3-ret3-mir5_{short}_eval-gpt-6-luna_mathleap")
 
 
 # effort: the Kaggle reasoning effort of the generator ("none" = no reasoning, "default" = send nothing, or a level).
 RUNS = {
     "luna": {"label": "GPT-6 Luna", "list_model": "gpt-6-luna", "generator": "openai/gpt-6-luna", "short": "gpt-6-luna",
-             "parts": ["numina15"], "effort": "none"},
+             "parts": ["numina15"], "effort": "none", "workers": 5},
     "haiku": {"label": "Claude Haiku 5.5", "list_model": "claude-haiku-5-5", "generator": "anthropic/claude-haiku-5-5",
-              "short": "claude-haiku-5-5", "parts": ALL_PARTS, "effort": "default"},
+              "short": "claude-haiku-5-5", "parts": ALL_PARTS, "effort": "default", "workers": 8},
     "gemma": {"label": "Gemma 4 31B", "list_model": "gemma-4-30b", "generator": "google/gemma-4-31b",
-              "short": "gemma-4-31b", "parts": ALL_PARTS, "effort": "default"},
+              "short": "gemma-4-31b", "parts": ALL_PARTS, "effort": "default", "workers": 8},
     "gptoss": {"label": "GPT-OSS 120B", "list_model": "gpt-oss-120b", "generator": "openai/gpt-oss-120b",
-               "short": "gpt-oss-120b", "parts": ALL_PARTS, "effort": "low"},
+               "short": "gpt-oss-120b", "parts": ALL_PARTS, "effort": "low", "workers": 8},
 }
 
 
@@ -52,7 +67,9 @@ def build(src_path, run_key, out_path):
     run = RUNS[run_key]
     gen, parts = run["generator"], run["parts"]
     task_name, run_id, experiment = _names(run["short"], parts)
-    n_questions = 3600 * ("numina15" in parts) + 1200 * len([p for p in parts if p != "numina15"])
+    n_questions = sum(PART_QUESTIONS[p] for p in parts)
+    WORKERS = run["workers"]
+    tests = [p for p in parts if p in TEST_PARTS]
     own_evaluator = gen == EVALUATOR
     nb = json.loads(open(src_path, encoding="utf-8").read())
     cells = nb["cells"]
@@ -65,9 +82,17 @@ def build(src_path, run_key, out_path):
 
     parts_words = {"numina15": "its 3,600 NuminaMath-1.5 targets (`numina_hard`)",
                    "gsm8k_train": "its 1,200 `gsm8k_train` questions", "math_train": "its 1,200 `math_train` questions"}
-    what = ", ".join(parts_words[p] for p in parts)
+    what = ", ".join(parts_words[p] for p in parts if p in parts_words)
+    if tests:
+        what += (", and every question of the test sets: AIME 2022-2026 (30 each), MATH500 (500), GSM8K test (1,319), "
+                 "Minerva Math (272) and OlympiadBench text-only (674)")
     roles = (f"every role on {gen}" if own_evaluator else
              f"generator (adaptation, solver, simplification) **{gen}**, evaluator **{EVALUATOR}** (unchanged)")
+
+    guard_words = ("duplicate guard on for every target: 3% of the `numina_hard`, `gsm8k_train` and `math_train` "
+                   "targets keep their copies on purpose, test questions never." if tests else
+                   "duplicate guard on for `numina_hard`, `gsm8k_train` and `math_train` (3% of the targets keep their "
+                   "copies on purpose).")
 
     # ---- header markdown -------------------------------------------------------------------------------------
     put(0, f"""# Layer 1 through the Kaggle CLI: {run['label']} (remote task, started from this notebook)
@@ -81,8 +106,7 @@ part is a core shared by the four models, 70% far apart; no target is a near-cop
 Layer-1 training question). Models: {roles}.
 {WORKERS} distributed workers, run ID `{run_id}`, experiment `{experiment}`: the trainsets experiment (zero-shot 3,
 one-shot 3, retrieval 3, mirror 5) **plus two-shot candidates**: Layer-1 grouping on, pairs of the 3 nearest retrieved
-samples (C(3,2) = 3 two-shot candidates). Corpus filter on; duplicate guard on for `numina_hard`, `gsm8k_train` and
-`math_train` (3% of the targets keep their copies on purpose).
+samples (C(3,2) = 3 two-shot candidates). Corpus filter on; {guard_words}
 
 Cell 3 downloads **every** list (pinned to Hugging Face commit `{HF_REV[:8]}`): for each of the four models its
 NuminaMath-1.5 list (3,600) and its `gsm8k_train` / `math_train` lists (1,200 each), plus `selection_report.json`.
@@ -125,7 +149,7 @@ NuminaMath-1.5 list (3,600) and its `gsm8k_train` / `math_train` lists (1,200 ea
     # For each model: its NuminaMath-1.5 targets (row indices, the HARD_QUESTIONS_INDICES_PATH format) and its
     # gsm8k_train / math_train row ids (BENCHMARK_SAMPLE files). All are downloaded; RUN_MODEL and RUN_PARTS choose.
     RUN_MODEL = "{run['list_model']}"     # whose lists this run uses: {', '.join(LIST_MODELS)}
-    RUN_PARTS = {json.dumps(parts)}     # numina15 (3,600), gsm8k_train (1,200), math_train (1,200)
+    RUN_PARTS = {json.dumps(parts)}     # training: numina15 (3,600), gsm8k_train (1,200), math_train (1,200); test sets: every question
     LAYER1_TARGETS_REVISION = "{HF_REV}"
     LAYER1_TARGETS_BASE = f"https://huggingface.co/datasets/mostafabehroozi/numinamath-2025/resolve/{{LAYER1_TARGETS_REVISION}}/layer1_targets"
     LAYER1_TARGETS_DIR = "/kaggle/working/data/layer1_targets"
@@ -169,10 +193,11 @@ NuminaMath-1.5 list (3,600) and its `gsm8k_train` / `math_train` lists (1,200 ea
     CONFIG["BENCHMARK_SAMPLE_SEED"] = 42   # same seed = exactly the same 1,500 + 1,500 questions every time''',
     '''    CONFIG["TARGET_BENCHMARK"] = "numina_hard"
     # changed by Claude: the targets come from RUN_PARTS (cell 3): numina15 = numina_hard from this model's list;
-    # gsm8k_train / math_train = exactly the rows of this model's lists (BENCHMARK_SAMPLE takes a row-id file).
+    # gsm8k_train / math_train = exactly the rows of this model's lists (BENCHMARK_SAMPLE takes a row-id file);
+    # any other part is a test set, run whole.
     _PART_BENCHMARK = {"numina15": "numina_hard", "gsm8k_train": "gsm8k_train", "math_train": "math_train"}
-    CONFIG["TARGET_BENCHMARKS"] = [_PART_BENCHMARK[p] for p in RUN_PARTS]
-    CONFIG["BENCHMARK_SAMPLE"] = {p: LAYER1_TARGET_PATHS[RUN_MODEL][p] for p in RUN_PARTS if p != "numina15"}
+    CONFIG["TARGET_BENCHMARKS"] = [_PART_BENCHMARK.get(p, p) for p in RUN_PARTS]
+    CONFIG["BENCHMARK_SAMPLE"] = {p: LAYER1_TARGET_PATHS[RUN_MODEL][p] for p in RUN_PARTS if p in ("gsm8k_train", "math_train")}  # test sets: every question
     if CONFIG["BENCHMARK_SAMPLE"]:
         from src.benchmark_data import benchmark_sample_size
         try:   # the cloned code must read row-id files (the BENCHMARK_SAMPLE loader change in src/benchmark_data.py)
@@ -181,9 +206,27 @@ NuminaMath-1.5 list (3,600) and its `gsm8k_train` / `math_train` lists (1,200 ea
             raise RuntimeError("This code version cannot read row-id files in BENCHMARK_SAMPLE; push the loader "
                                "change first, or keep RUN_PARTS = ['numina15'].") from _error
     CONFIG["BENCHMARK_SAMPLE_SEED"] = 42
-    # added by Claude: the duplicate guard blocks a target's (reworded) copies during retrieval for all three kinds of
+    # added by Claude: the duplicate guard blocks a target's (reworded) copies during retrieval for every target
+    # (its default leaves numina_hard and the test sets out). 3% of each training part keeps its copies on purpose;
+    # a guarded benchmark DUPLICATE_GUARD_KEEP_FRACTION does not name (every test set) keeps none.
+    CONFIG["DUPLICATE_GUARD_BENCHMARKS"] = list(CONFIG["TARGET_BENCHMARKS"])
+    CONFIG["DUPLICATE_GUARD_KEEP_FRACTION"] = {"numina_hard": 0.03, "gsm8k_train": 0.03, "math_train": 0.03}''')
+    assert TRAIN_KEEP_FRACTION == 0.03, "update the keep share written just above"
+    if not tests:   # a training-only run keeps its original guard settings (they are part of the run's manifest)
+        t = sub(t, '''    # added by Claude: the duplicate guard blocks a target's (reworded) copies during retrieval for every target
+    # (its default leaves numina_hard and the test sets out). 3% of each training part keeps its copies on purpose;
+    # a guarded benchmark DUPLICATE_GUARD_KEEP_FRACTION does not name (every test set) keeps none.
+    CONFIG["DUPLICATE_GUARD_BENCHMARKS"] = list(CONFIG["TARGET_BENCHMARKS"])
+    CONFIG["DUPLICATE_GUARD_KEEP_FRACTION"] = {"numina_hard": 0.03, "gsm8k_train": 0.03, "math_train": 0.03}''',
+                '''    # added by Claude: the duplicate guard blocks a target's (reworded) copies during retrieval for all three kinds of
     # Layer-1 targets; its default leaves numina_hard out. DUPLICATE_GUARD_KEEP_FRACTION (3%) is left as it is.
     CONFIG["DUPLICATE_GUARD_BENCHMARKS"] = ["numina_hard", "gsm8k_train", "math_train"]''')
+
+    # the saved vectors of every benchmark (Minerva / OlympiadBench were added in BENCHMARK_EMBEDDINGS_REV)
+    t = sub(t, f"numinamath-2025/resolve/{OLD_BENCHMARK_EMBEDDINGS_REV}/benchmark_embeddings/",
+            f"numinamath-2025/resolve/{BENCHMARK_EMBEDDINGS_REV}/benchmark_embeddings/")
+    t = sub(t, "    # added by Claude: saved embeddings of the benchmark questions (numina_hard, math500, gsm8k, aime25, aime26) for the chosen model.",
+            "    # added by Claude: saved embeddings of the benchmark questions (every training and test set of this run) for the chosen model.")
 
     t = sub(t, 'CONFIG["DISTRIBUTED_RUN_ID"] = "TrainSets_GSM_MATH_ZS3-1S3-R3-Mir5_gpt-6-luna_numina15"',
             f'CONFIG["DISTRIBUTED_RUN_ID"] = "{run_id}"')
@@ -197,7 +240,7 @@ NuminaMath-1.5 list (3,600) and its `gsm8k_train` / `math_train` lists (1,200 ea
     anchor = "    # --- 3. Load Target Queries (Benchmarks) ---"
     t = sub(t, anchor, '''    # added by Claude: numina_hard targets are corpus rows, and their vectors are those rows of the corpus embedding
     # file (the same model and recipe). The saved benchmark folder holds only the old 2,000-row set, so without this
-    # every other target would load MathLeap-Qwen-8B on CPU (~77 s a question). gsm8k_train / math_train have saved vectors.
+    # every other target would load MathLeap-Qwen-8B on CPU (~77 s a question). Every other benchmark has saved vectors.
     if exemplar_data and hasattr(embedding_model, "vectors") and "numina_hard" in CONFIG["TARGET_BENCHMARKS"]:
         from src.query_embeddings import text_key
         _hq_rows = load_json(CONFIG["HARD_QUESTIONS_INDICES_PATH"]) or []
@@ -234,7 +277,8 @@ NuminaMath-1.5 list (3,600) and its `gsm8k_train` / `math_train` lists (1,200 ea
         # changed by Claude: on (was False).
         "APPLY_LAYER1_GROUPING": True,''')
     t = sub(t, "    print(len(q), \"questions\")",
-            "    print(len(q), \"questions\")\n    assert len(q) == 3600 * (\"numina15\" in RUN_PARTS) + 1200 * len([p for p in RUN_PARTS if p != \"numina15\"]), len(q)")
+            "    print(len(q), \"questions\")\n    _part_questions = " + json.dumps(PART_QUESTIONS)
+            + "\n    assert len(q) == sum(_part_questions[p] for p in RUN_PARTS), len(q)")
     assert "bench-16-trainsets" not in t and "hard_questions_n2000" not in t
     put(11, t)
 
