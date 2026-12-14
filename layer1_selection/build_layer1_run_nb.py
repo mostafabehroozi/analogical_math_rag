@@ -46,13 +46,15 @@ def _names(short, parts):
 
 
 # effort: the Kaggle reasoning effort of the generator ("none" = no reasoning, "default" = send nothing, or a level).
+# Tested on Kaggle Benchmarks 2026-12-14 (reports/kaggle_thinking_off_test.md): "none" turns thinking off for Haiku,
+# Gemma and Luna; gpt-oss-120b cannot turn it off ("none" still reasons, more than "low"), so it uses "low".
 RUNS = {
     "luna": {"label": "GPT-6 Luna", "list_model": "gpt-6-luna", "generator": "openai/gpt-6-luna", "short": "gpt-6-luna",
              "parts": ["numina15"], "effort": "none", "workers": 5},
     "haiku": {"label": "Claude Haiku 5.5", "list_model": "claude-haiku-5-5", "generator": "anthropic/claude-haiku-5-5",
-              "short": "claude-haiku-5-5", "parts": ALL_PARTS, "effort": "default", "workers": 8},
+              "short": "claude-haiku-5-5", "parts": ALL_PARTS, "effort": "none", "workers": 8},
     "gemma": {"label": "Gemma 4 31B", "list_model": "gemma-4-30b", "generator": "google/gemma-4-31b",
-              "short": "gemma-4-31b", "parts": ALL_PARTS, "effort": "default", "workers": 8},
+              "short": "gemma-4-31b", "parts": ALL_PARTS, "effort": "none", "workers": 8},
     "gptoss": {"label": "GPT-OSS 120B", "list_model": "gpt-oss-120b", "generator": "openai/gpt-oss-120b",
                "short": "gpt-oss-120b", "parts": ALL_PARTS, "effort": "low", "workers": 8},
 }
