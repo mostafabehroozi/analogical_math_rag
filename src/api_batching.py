@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Hashable, Iterable, List, Mapping, Optional
 
+from src.api_call_limits import CallLimitSettings, call_slot, timed_call
 from src.context_logger import tprint
 
 
@@ -34,10 +35,14 @@ class BatchSettings:
     max_concurrent_batches: int
     poll_seconds: float
     timeout_seconds: float
+    # API_CONCURRENCY_LIMIT_* / API_CALL_DURATION_STATS_EVERY of the calling
+    # experiment: a submitted batch is one provider call for both.
+    call_limits: CallLimitSettings = CallLimitSettings()
 
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> "BatchSettings":
         settings = cls(
+            call_limits=CallLimitSettings.from_config(config),
             max_size=int(config.get("API_BATCH_MAX_SIZE", 20)),
             collect_seconds=float(config.get("API_BATCH_COLLECT_SECONDS", 2.0)),
             max_concurrent_batches=int(config.get("API_BATCH_MAX_CONCURRENT_BATCHES", 2)),
@@ -308,7 +313,9 @@ class APIBatchDispatcher:
         label = f"[API BATCH {self.provider_name} #{batch_number}]"
         tprint(f"{label} submitting {len(batch)} request(s).", level="INFO")
         try:
-            responses = self._submit_batch(batch, settings)
+            # The whole batch is one provider call: one global slot, one duration.
+            with call_slot(settings.call_limits), timed_call(settings.call_limits):
+                responses = self._submit_batch(batch, settings)
             # A caller only wakes up with its own response dict, so anything
             # else would leave it waiting forever.
             if len(responses) != len(batch) or not all(isinstance(response, dict) for response in responses):

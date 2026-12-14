@@ -215,6 +215,17 @@ CONFIG = {
     # own entry). None or 0 = no limit. Provider batches are governed by
     # API_BATCH_MAX_CONCURRENT_BATCHES instead.
     "API_MAX_CONCURRENT_CALLS": None,
+    # Global cap on provider API calls in flight at once, summed over every
+    # provider and model in this process (src/api_call_limits.py). One call is
+    # one request to the provider: a direct request, or one provider batch
+    # submission, which counts once however many prompts it carries. Applies on
+    # top of API_MAX_CONCURRENT_CALLS. Meant mostly for Gemini, works for all.
+    "API_CONCURRENCY_LIMIT_ENABLED": False,
+    "API_CONCURRENCY_LIMIT_MAX_CALLS": 10,  # Used only while the switch above is True
+    # After every N finished provider API calls (a batch = one call), print one
+    # "⏱️ [API CALL TIME]" line with the min / mean / max seconds of those N
+    # calls. 0 = off.
+    "API_CALL_DURATION_STATS_EVERY": 1000,
     "BASE_OUTPUT_DIR": BASE_OUTPUT_DIR,
     "DATA_DIR": DATA_DIR,
     "LOGS_DIR": LOGS_DIR,

@@ -288,6 +288,8 @@ _RUNTIME_PREFIXES = (
     # Console output only (src/console_output.py): what is printed, cleared
     # and written to printing.txt never changes a result.
     "AUTO_CLEAR_CELL_OUTPUT", "PRINTING_LOG_", "API_TIMING_",
+    # Global in-flight cap and the call-duration line: pacing and console only.
+    "API_CONCURRENCY_LIMIT_", "API_CALL_DURATION_STATS_",
 )
 _RUNTIME_EXACT = {
     "BASE_OUTPUT_DIR", "DATA_DIR", "LOGS_DIR", "OUTPUTS_DIR", "RESULTS_DIR",

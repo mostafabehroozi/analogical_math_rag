@@ -31,6 +31,7 @@ from src.api_routing import (
     used_pool_names, validate_provider_pools,
 )
 from src import console_output
+from src.api_call_limits import CallLimitSettings, call_slot, timed_call
 from src.context_logger import (
     ctx_api_failures, ctx_query_idx, ctx_batch_id, record_api_failure, tprint, track_api_failures,
 )
@@ -284,10 +285,17 @@ def _request_timeout(config: Dict[str, Any], provider_name: str) -> float:
 
 @contextlib.contextmanager
 def _call_slot(config: Dict[str, Any], provider_name: str, model_name: Optional[str]) -> Iterator[None]:
-    """Hold a concurrency slot, wait the call gap, then send inside the block."""
-    with concurrency_limiter.slot(config, provider_name, model_name):
+    """Hold the provider's slot, then a global one, wait the call gap, then send inside the block.
+
+    The global slot (API_CONCURRENCY_LIMIT_*) is taken after the provider's own,
+    so a provider at its API_MAX_CONCURRENT_CALLS cap never holds global slots
+    while it waits. The send itself is timed for API_CALL_DURATION_STATS_EVERY.
+    """
+    limits = CallLimitSettings.from_config(config)
+    with concurrency_limiter.slot(config, provider_name, model_name), call_slot(limits):
         _pace_provider_call(config, provider_name, model_name)
-        yield
+        with timed_call(limits):
+            yield
 
 
 @dataclass(frozen=True)
