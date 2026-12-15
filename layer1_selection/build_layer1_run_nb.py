@@ -29,8 +29,8 @@ BENCHMARK_EMBEDDINGS_REV = "bca408b7b5bb7aa5b7da9f3fa1cc4fb77c8e7895"
 OLD_BENCHMARK_EMBEDDINGS_REV = "d8e28a4b5bcad5b7dfac78f3bb13f90901f9dd03"
 
 
-def _names(short, parts):
-    """Task name, run ID and experiment name of a run."""
+def _names(short, parts, suffix=""):
+    """Task name, run ID and experiment name of a run (suffix: see "name_suffix" in RUNS)."""
     if parts == ["numina15"]:   # the first run (GPT-6 Luna, NuminaMath only) keeps its names
         return (f"bench-16-layer1-numina-{short.split('-')[-1]}",
                 f"Layer1_Numina3600_ZS3-1S3-2Stop3-R3-Mir5_{short}_mathleap",
@@ -41,20 +41,24 @@ def _names(short, parts):
                 f"numina3600-gsm1200-math1200_Zshot3-1shot3-2shot3-ret3-mir5_{short}_eval-gpt-6-luna_mathleap")
     assert parts == ALL_PARTS, parts
     return (f"bench-16-layer1-{short}",
-            f"Layer1_Numina3600-GSM1200-MATH1200-TestSets2915_ZS3-1S3-2Stop3-R3-Mir5_{short}_eval-gpt-6-luna_mathleap",
-            f"numina3600-gsm1200-math1200-testsets2915_Zshot3-1shot3-2shot3-ret3-mir5_{short}_eval-gpt-6-luna_mathleap")
+            f"Layer1_Numina3600-GSM1200-MATH1200-TestSets2915_ZS3-1S3-2Stop3-R3-Mir5_{short}_eval-gpt-6-luna_mathleap{suffix}",
+            f"numina3600-gsm1200-math1200-testsets2915_Zshot3-1shot3-2shot3-ret3-mir5_{short}_eval-gpt-6-luna_mathleap{suffix}")
 
 
 # effort: the Kaggle reasoning effort of the generator ("none" = no reasoning, "default" = send nothing, or a level).
 # Tested on Kaggle Benchmarks 2026-12-14 (reports/kaggle_thinking_off_test.md): "none" turns thinking off for Haiku,
 # Gemma and Luna; gpt-oss-120b cannot turn it off ("none" still reasons, more than "low"), so it uses "low".
+# name_suffix: Haiku and Gemma first ran with "default" (thinking on) under the names without a suffix; thinking off
+# is another experiment, so it gets its own run ID and experiment name (one run never mixes the two settings).
 RUNS = {
     "luna": {"label": "GPT-6 Luna", "list_model": "gpt-6-luna", "generator": "openai/gpt-6-luna", "short": "gpt-6-luna",
              "parts": ["numina15"], "effort": "none", "workers": 5},
     "haiku": {"label": "Claude Haiku 5.5", "list_model": "claude-haiku-5-5", "generator": "anthropic/claude-haiku-5-5",
-              "short": "claude-haiku-5-5", "parts": ALL_PARTS, "effort": "none", "workers": 8},
+              "short": "claude-haiku-5-5", "parts": ALL_PARTS, "effort": "none", "workers": 8,
+              "name_suffix": "_think-off"},
     "gemma": {"label": "Gemma 4 31B", "list_model": "gemma-4-30b", "generator": "google/gemma-4-31b",
-              "short": "gemma-4-31b", "parts": ALL_PARTS, "effort": "none", "workers": 8},
+              "short": "gemma-4-31b", "parts": ALL_PARTS, "effort": "none", "workers": 8,
+              "name_suffix": "_think-off"},
     "gptoss": {"label": "GPT-OSS 120B", "list_model": "gpt-oss-120b", "generator": "openai/gpt-oss-120b",
                "short": "gpt-oss-120b", "parts": ALL_PARTS, "effort": "low", "workers": 8},
 }
@@ -68,7 +72,7 @@ def sub(value, old, new, count=1):
 def build(src_path, run_key, out_path):
     run = RUNS[run_key]
     gen, parts = run["generator"], run["parts"]
-    task_name, run_id, experiment = _names(run["short"], parts)
+    task_name, run_id, experiment = _names(run["short"], parts, run.get("name_suffix", ""))
     n_questions = sum(PART_QUESTIONS[p] for p in parts)
     WORKERS = run["workers"]
     tests = [p for p in parts if p in TEST_PARTS]

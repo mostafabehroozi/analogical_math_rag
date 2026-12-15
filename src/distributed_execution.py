@@ -548,6 +548,16 @@ def validate_manifest_compatibility(
             " set CONFIG['CORPUS_FILTER_ENABLED'] = False (and the original EXEMPLAR_CORPUS) to resume"
             " a run started without it."
         )
+    reasoning_keys = [key for key in changed_settings if "REASONING_EFFORT" in key]
+    if reasoning_keys:
+        old_values = _config_values(existing_manifest, reasoning_keys)
+        new_values = _config_values(expected_manifest, reasoning_keys)
+        hint += (
+            " The reasoning (thinking) setting changed: the existing work used "
+            f"{old_values}, this invocation uses {new_values}. Thinking changes what the generator"
+            " writes, so both cannot share one run; give this setting its own DISTRIBUTED_RUN_ID"
+            " (e.g. append _think-off), or restore the old setting to continue the old run."
+        )
     raise DistributedManifestMismatch(
         "Existing run manifest does not match this invocation"
         + (f" (changed: {', '.join(changed)})" if changed else "")
@@ -572,6 +582,17 @@ def _changed_config_keys(existing_manifest: Mapping[str, Any], expected_manifest
         if isinstance(a, Mapping) and isinstance(b, Mapping):
             keys.update(key for key in set(a) | set(b) if a.get(key) != b.get(key))
     return sorted(str(key) for key in keys)
+
+
+def _config_values(manifest: Mapping[str, Any], keys: List[str]) -> Dict[str, Any]:
+    """The values of ``keys`` in a manifest's experiments (absent keys shown as None)."""
+    values: Dict[str, Any] = {}
+    for experiment in manifest.get("experiments", []):
+        config = experiment.get("config") if isinstance(experiment, Mapping) else None
+        if isinstance(config, Mapping):
+            for key in keys:
+                values.setdefault(key, config.get(key))
+    return values
 
 
 def resolve_code_fingerprint(project_root: os.PathLike[str] | str) -> str:
