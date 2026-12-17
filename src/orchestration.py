@@ -89,7 +89,7 @@ from src.layer1_base_execution import (
     _get_cache_filename, 
     _get_cache_path
 )
-from src.layer1_grouping import run_layer1_grouping
+from src.layer1_grouping import run_layer1_grouping, summarize_main_question_ccs
 from src.layer2_integration import run_layer2_complete_pipeline
 
 from src.utils import save_json, save_json_atomic, load_json
@@ -1038,7 +1038,8 @@ def run_pipeline_for_single_query(
                     "LAYER1_BASE_CCS_ENABLED",
                     "APPLY_LAYER1_GROUPING", "LAYER1_GROUPING_ONLY_MODE", "LAYER1_GROUP_SIZES",
                     "LAYER1_GROUPING_TOP_N", "LAYER1_GROUPING_PROMPT_TEMPLATE", "LAYER1_GROUPING_TEMPERATURE",
-                    "LAYER1_GROUPING_MIRROR_EVALUATION",
+                    "LAYER1_GROUPING_MIRROR_EVALUATION", "LAYER1_GROUPING_CCS_N",
+                    "LAYER1_GROUPING_CCS_TEMPERATURE",
                     # Reverse Validation Flags
                     "APPLY_REVERSE_VALIDATION", "REVERSE_VALIDATION_CANDIDATES_N",
                     "REVERSE_VALIDATION_RETRIEVAL_K", "REVERSE_VALIDATION_ATTEMPTS_N",
@@ -1156,6 +1157,7 @@ def run_pipeline_for_single_query(
             
             # Store Layer 1 state in run_log for reference
             run_log['layer1_base_execution_state'] = layer1_state
+            run_log['main_question_ccs'] = summarize_main_question_ccs(layer1_state, None)
             
             # --- FIXED: Handle LAYER1_ONLY_MODE correctly regardless of success/failure ---
             if config.get('LAYER1_ONLY_MODE', False) and not config.get(
@@ -1220,6 +1222,9 @@ def run_pipeline_for_single_query(
             )
 
         run_log['layer1_grouping_state'] = grouping_state
+        run_log['main_question_ccs'] = summarize_main_question_ccs(
+            run_log.get('layer1_base_execution_state'), grouping_state
+        )
         stop_after_grouping = bool(
             config.get('LAYER1_GROUPING_ONLY_MODE', False)
             or (

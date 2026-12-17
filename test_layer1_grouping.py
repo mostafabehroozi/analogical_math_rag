@@ -241,6 +241,120 @@ class CombinedExperimentTests(unittest.TestCase):
         self.assertIn("LAYER1_GROUPING_TOP_N", flags)
 
 
+class MainQuestionCcsTests(unittest.TestCase):
+    """The dataset-construction record: ZS CCS, Q|R1, Q|R2 and the CCS of Q|R1+R2."""
+
+    def setUp(self):
+        self.wrong = set()   # solver call numbers whose answers the judge rejects
+
+        def selective_judge(model_answer, ground_truth, api_manager, config, target_index=None):
+            number = int(model_answer.split("<<answer ")[1].split(">>")[0])
+            return {"status": "SUCCESS", "is_correct": number not in self.wrong}
+
+        for module in (pipeline_steps, layer1_grouping, layer1_base_execution):
+            patcher = patch.object(module, "evaluate_single_answer_with_llm", selective_judge)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.solver = FakeSolver()
+
+    def group(self, **overrides):
+        return layer1_grouping.run_layer1_grouping(
+            target_query_index=0, target_query=TARGET, ground_truth_answer="7",
+            embedding_model=None, exemplar_data=EXEMPLAR_DATA, api_manager_solve=self.solver,
+            api_manager_eval=object(), config=config(**overrides), retrieved_set=RETRIEVED_SET,
+        )
+
+    def test_the_r1_r2_pair_is_solved_n_more_times_for_its_ccs(self):
+        self.wrong = {3}   # the second CCS attempt
+        state = self.group(LAYER1_GROUPING_TOP_N=2, LAYER1_GROUPING_MIRROR_EVALUATION=False,
+                           LAYER1_GROUPING_CCS_N=3)
+        self.assertEqual(state["overall_status"], "SUCCESS")
+        self.assertEqual(state["step_statuses"]["ccs_attempts"], "SUCCESS")
+        self.assertEqual(set(state["candidate_set"]), {"group_s2_p0-1"})
+        pair_prompt = layer1_grouping.build_group_prompt(TARGET, [4, 2], EXEMPLAR_DATA, config())
+        # One candidate at the one-shot temperature, then 3 attempts at the zero-shot one.
+        self.assertEqual(self.solver.calls, [(pair_prompt, 0.0)] + [(pair_prompt, 0.7)] * 3)
+        attempts = state["ccs_attempts"]["group_s2_p0-1"]
+        self.assertEqual([a["attempt"] for a in attempts], [0, 1, 2])
+        self.assertEqual(sorted(a["is_correct"] for a in attempts), [False, True, True])
+        self.assertEqual(state["ccs"]["group_s2_p0-1"],
+                         {"n_attempts": 3, "n_judged": 3, "n_correct": 2, "ccs": 2 / 3})
+        self.assertTrue(state["ground_truth_labels"]["group_s2_p0-1"]["is_correct"])
+        snapshot = state["metadata"]["config_snapshot"]
+        self.assertEqual(snapshot["LAYER1_GROUPING_CCS_N"], 3)
+        self.assertEqual(snapshot["LAYER1_GROUPING_CCS_TEMPERATURE"], 0.7)
+
+    def test_off_by_default_and_the_state_is_unchanged(self):
+        state = self.group(LAYER1_GROUPING_TOP_N=2, LAYER1_GROUPING_MIRROR_EVALUATION=False)
+        self.assertNotIn("ccs_attempts", state)
+        self.assertNotIn("ccs_attempts", state["step_statuses"])
+        self.assertNotIn("LAYER1_GROUPING_CCS_N", state["metadata"]["config_snapshot"])
+        self.assertEqual(len(self.solver.calls), 1)
+        for bad in (-1, True, "3", 1.5):
+            with self.assertRaises(ValueError):
+                layer1_grouping.grouping_ccs_attempts({"LAYER1_GROUPING_CCS_N": bad})
+
+    def test_a_failed_attempt_counts_as_wrong_and_leaves_a_partial_state(self):
+        original = self.solver.generate_content
+
+        def flaky(prompt, model_name, temperature=None, **kwargs):
+            response = original(prompt, model_name, temperature=temperature, **kwargs)
+            return {"status": "FAILURE", "text": None} if len(self.solver.calls) == 2 else response
+
+        self.solver.generate_content = flaky
+        state = self.group(LAYER1_GROUPING_TOP_N=2, LAYER1_GROUPING_MIRROR_EVALUATION=False,
+                           LAYER1_GROUPING_CCS_N=2)
+        self.assertEqual(state["step_statuses"]["ccs_attempts"], "PARTIAL")
+        self.assertEqual(state["overall_status"], "PARTIAL")
+        self.assertEqual(state["ccs"]["group_s2_p0-1"],
+                         {"n_attempts": 2, "n_judged": 1, "n_correct": 1, "ccs": 0.5})
+        self.assertFalse(distributed_execution.run_log_successful(
+            {"pipeline_status": "SUCCESS", "layer1_grouping_state": state}))
+
+    def test_the_run_log_holds_the_main_question_record(self):
+        retrieval = {"status": "SUCCESS", "retrieved_indices": [4, 2],
+                     "retrieved_similarity_scores": [0.9, 0.8], "trace": []}
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                layer1_base_execution, "retrieve", return_value=retrieval):
+            run_config = config(
+                experiment_name="dataset", RESULTS_DIR=directory, LAYER1_CACHE_DIR=directory,
+                DISTRIBUTED_EXECUTION_ENABLED=False, TOP_N_CANDIDATES_RETRIEVAL=2,
+                APPLY_LAYER1_BASE_EXECUTION=True, LAYER1_ONLY_MODE=True,
+                LAYER1_ZERO_SHOT_CANDIDATES_N=3, LAYER1_ONE_SHOT_CANDIDATES_N=2,
+                APPLY_LAYER1_GROUPING=True, LAYER1_GROUPING_CCS_N=3,
+            )
+            log = orchestration.run_pipeline_for_single_query(
+                hard_list_idx=0, target_query=TARGET, config=run_config, embedding_model=None,
+                exemplar_data=EXEMPLAR_DATA, api_managers={"openrouter": self.solver},
+                hard_solutions=["7"],
+            )
+        self.assertEqual(log["pipeline_status"], "SUCCESS")
+        self.assertEqual(log["config_flags_used"]["LAYER1_GROUPING_CCS_N"], 3)
+        summary = log["main_question_ccs"]
+        self.assertEqual(summary["R1"], {"retrieval_position": 0, "corpus_index": 4, "similarity_score": 0.9})
+        self.assertEqual(summary["R2"]["corpus_index"], 2)
+        self.assertEqual(summary["zero_shot"], {"n_attempts": 3, "n_judged": 3, "n_correct": 3,
+                                                "ccs": 1.0, "candidate_ids": ["zs_0", "zs_1", "zs_2"]})
+        self.assertEqual(summary["one_shot_R1"]["candidate_id"], "4")
+        self.assertTrue(summary["one_shot_R1"]["is_correct"])
+        self.assertTrue(summary["one_shot_R2"]["is_correct"])
+        two_shot = summary["two_shot_R1_R2"]
+        self.assertEqual(two_shot["candidate_id"], "group_s2_p0-1")
+        self.assertEqual((two_shot["n_attempts"], two_shot["n_correct"], two_shot["ccs"]), (3, 3, 1.0))
+        # The same record from the JSON-saved states (integer keys become strings).
+        import json
+        saved = json.loads(json.dumps(log))
+        self.assertEqual(
+            layer1_grouping.summarize_main_question_ccs(
+                saved["layer1_base_execution_state"], saved["layer1_grouping_state"]),
+            json.loads(json.dumps(summary)))
+
+    def test_missing_pieces_are_none(self):
+        summary = layer1_grouping.summarize_main_question_ccs(None, None)
+        self.assertEqual(summary, {"schema_version": 1, "R1": None, "R2": None, "zero_shot": None,
+                                   "one_shot_R1": None, "one_shot_R2": None, "two_shot_R1_R2": None})
+
+
 class IncompleteGroupingIsRetriedTests(unittest.TestCase):
     """A run that continues past grouping reports the standard pipeline's status."""
 

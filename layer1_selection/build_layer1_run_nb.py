@@ -7,6 +7,13 @@ and the trainsets experiment with two-shot candidates added (Layer-1 grouping: p
 samples). The generator (adaptation, solver, simplification) is the run's model; the evaluator stays GPT-6 Luna in
 every run. Haiku, Gemma and GPT-OSS also run every question of the paper's test sets (TEST_PARTS) in the same run,
 8 workers; the duplicate guard covers every target, and only the training targets keep 3% of their copies.
+
+Two-shot CCS (on by default): the pairs are also solved TWO_SHOT_CCS_N more times at the zero-shot temperature and
+judged (LAYER1_GROUPING_CCS_N), so each log holds the main question's zero-shot CCS, Q|R1, Q|R2 and the two-shot
+(R1+R2) CCS in "main_question_ccs" (README: "Dataset construction"). That is another experiment, so it gets its own
+run ID and experiment name. The task clones GitHub, so that code must be pushed first; the task checks it.
+    python layer1_selection/build_layer1_run_nb.py <template> <run> <output.ipynb> --without-two-shot-ccs
+rebuilds the earlier notebooks (no two-shot CCS, the earlier names).
 """
 import json
 import re
@@ -27,10 +34,21 @@ TRAIN_KEEP_FRACTION = 0.03   # training targets that keep their copies on purpos
 # numinamath-2025 commit whose benchmark_embeddings/ hold every benchmark above (Minerva / OlympiadBench added)
 BENCHMARK_EMBEDDINGS_REV = "bca408b7b5bb7aa5b7da9f3fa1cc4fb77c8e7895"
 OLD_BENCHMARK_EMBEDDINGS_REV = "d8e28a4b5bcad5b7dfac78f3bb13f90901f9dd03"
+# Extra solves of every two-shot pair for its CCS; = LAYER1_ZERO_SHOT_CANDIDATES_N (3), so both CCS share a denominator.
+TWO_SHOT_CCS_N = 3
 
 
-def _names(short, parts, suffix=""):
+def _names(short, parts, suffix="", two_shot_ccs=False):
     """Task name, run ID and experiment name of a run (suffix: see "name_suffix" in RUNS)."""
+    task, run_id, experiment = _base_names(short, parts, suffix)
+    if two_shot_ccs:   # another experiment: never the run ID of a run without it
+        run_id = run_id.replace("-2Stop3-", f"-2Stop3-CCS{TWO_SHOT_CCS_N}-", 1)
+        experiment = experiment.replace("-2shot3-", f"-2shot3-ccs{TWO_SHOT_CCS_N}-", 1)
+        assert f"CCS{TWO_SHOT_CCS_N}" in run_id and f"ccs{TWO_SHOT_CCS_N}" in experiment
+    return task, run_id, experiment
+
+
+def _base_names(short, parts, suffix=""):
     if parts == ["numina15"]:   # the first run (GPT-6 Luna, NuminaMath only) keeps its names
         return (f"bench-16-layer1-numina-{short.split('-')[-1]}",
                 f"Layer1_Numina3600_ZS3-1S3-2Stop3-R3-Mir5_{short}_mathleap",
@@ -69,10 +87,10 @@ def sub(value, old, new, count=1):
     return value.replace(old, new, count) if count else value.replace(old, new)
 
 
-def build(src_path, run_key, out_path):
+def build(src_path, run_key, out_path, two_shot_ccs=True):
     run = RUNS[run_key]
     gen, parts = run["generator"], run["parts"]
-    task_name, run_id, experiment = _names(run["short"], parts, run.get("name_suffix", ""))
+    task_name, run_id, experiment = _names(run["short"], parts, run.get("name_suffix", ""), two_shot_ccs)
     n_questions = sum(PART_QUESTIONS[p] for p in parts)
     WORKERS = run["workers"]
     tests = [p for p in parts if p in TEST_PARTS]
@@ -100,6 +118,11 @@ def build(src_path, run_key, out_path):
                    "duplicate guard on for `numina_hard`, `gsm8k_train` and `math_train` (3% of the targets keep their "
                    "copies on purpose).")
 
+    ccs_words = (f" **Two-shot CCS:** every pair is solved {TWO_SHOT_CCS_N} more times at the zero-shot temperature "
+                 f"(0.7) and judged, so each log's `main_question_ccs` holds the zero-shot CCS, Q|R1, Q|R2 and the "
+                 f"two-shot (R1+R2) CCS. The task clones GitHub: push that code first (the task stops if it is missing)."
+                 if two_shot_ccs else "")
+
     # ---- header markdown -------------------------------------------------------------------------------------
     put(0, f"""# Layer 1 through the Kaggle CLI: {run['label']} (remote task, started from this notebook)
 
@@ -112,7 +135,7 @@ part is a core shared by the four models, 70% far apart; no target is a near-cop
 Layer-1 training question). Models: {roles}.
 {WORKERS} distributed workers, run ID `{run_id}`, experiment `{experiment}`: the trainsets experiment (zero-shot 3,
 one-shot 3, retrieval 3, mirror 5) **plus two-shot candidates**: Layer-1 grouping on, pairs of the 3 nearest retrieved
-samples (C(3,2) = 3 two-shot candidates). Corpus filter on; {guard_words}
+samples (C(3,2) = 3 two-shot candidates).{ccs_words} Corpus filter on; {guard_words}
 
 Cell 3 downloads **every** list (pinned to Hugging Face commit `{HF_REV[:8]}`): for each of the four models its
 NuminaMath-1.5 list (3,600) and its `gsm8k_train` / `math_train` lists (1,200 each), plus `selection_report.json`.
@@ -282,6 +305,20 @@ NuminaMath-1.5 list (3,600) and its `gsm8k_train` / `math_train` lists (1,200 ea
         "APPLY_LAYER1_GROUPING": False,''', '''        # Layer 1 grouping = the two-shot candidates: pairs of the 3 nearest retrieved samples (C(3,2) = 3).
         # changed by Claude: on (was False).
         "APPLY_LAYER1_GROUPING": True,''')
+    if two_shot_ccs:
+        t = sub(t, '''        "LAYER1_GROUPING_MIRROR_EVALUATION": True,
+''', f'''        "LAYER1_GROUPING_MIRROR_EVALUATION": True,
+        # added by Claude: the two-shot CCS: every pair solved {TWO_SHOT_CCS_N} more times at the zero-shot
+        # temperature (0.7) and judged; = LAYER1_ZERO_SHOT_CANDIDATES_N, so both CCS share a denominator.
+        "LAYER1_GROUPING_CCS_N": {TWO_SHOT_CCS_N},
+''')
+        # Older code ignores the setting and would fill this run ID with logs that have no two-shot CCS.
+        t = sub(t, "    sh('git clone https://github.com/mostafabehroozi/analogical_math_rag.git')\n",
+                "    sh('git clone https://github.com/mostafabehroozi/analogical_math_rag.git')\n"
+                "    # added by Claude: this run needs the two-shot CCS code (LAYER1_GROUPING_CCS_N)\n"
+                "    if 'LAYER1_GROUPING_CCS_N' not in open('/kaggle/working/analogical_math_rag/src/layer1_grouping.py', "
+                "encoding='utf-8').read():\n"
+                "        raise RuntimeError('The cloned code has no two-shot CCS (LAYER1_GROUPING_CCS_N): push it to GitHub first.')\n")
     t = sub(t, "    print(len(q), \"questions\")",
             "    print(len(q), \"questions\")\n    _part_questions = " + json.dumps(PART_QUESTIONS)
             + "\n    assert len(q) == sum(_part_questions[p] for p in RUN_PARTS), len(q)")
@@ -299,4 +336,6 @@ NuminaMath-1.5 list (3,600) and its `gsm8k_train` / `math_train` lists (1,200 ea
 
 
 if __name__ == "__main__":
-    print(build(sys.argv[1], sys.argv[2], sys.argv[3]))
+    flags = sys.argv[4:]
+    assert set(flags) <= {"--without-two-shot-ccs"}, flags
+    print(build(sys.argv[1], sys.argv[2], sys.argv[3], two_shot_ccs="--without-two-shot-ccs" not in flags))

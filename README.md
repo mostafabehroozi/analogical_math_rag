@@ -306,6 +306,47 @@ and one-shot candidates only. Cost per question with K=5: 10 generations,
 ground-truth judgments. A grouping state that is not `SUCCESS` is retried even
 when the standard pipeline that follows it succeeded.
 
+### Dataset construction: the main-question record
+
+For every main question Q with its two most similar retrieved samples R1 and
+R2 (retrieval positions 0 and 1, descending similarity), the run log holds:
+
+| Measurement | Where it comes from | Run-log field |
+| --- | --- | --- |
+| CCS of Q zero-shot | the `LAYER1_ZERO_SHOT_CANDIDATES_N` zero-shot candidates (temperature 0.7), each judged against the ground truth | `main_question_ccs.zero_shot` |
+| Q solved once with R1 | Layer 1's one-shot candidate of R1 (temperature 0) | `main_question_ccs.one_shot_R1` |
+| Q solved once with R2 | Layer 1's one-shot candidate of R2 (temperature 0) | `main_question_ccs.one_shot_R2` |
+| CCS of Q two-shot (R1 + R2) | the pair `group_s2_p0-1` solved `LAYER1_GROUPING_CCS_N` more times (temperature 0.7), each judged | `main_question_ccs.two_shot_R1_R2` |
+
+CCS = correct attempts / attempts made; an attempt that failed to generate or
+to be judged counts as wrong (`n_judged` says how many were judged). The raw
+two-shot attempts are in `layer1_grouping_state.ccs_attempts`, their scores in
+`layer1_grouping_state.ccs`; the pair's single temperature-0 candidate keeps
+its id, mirror row and label as before. `main_question_ccs` is derived only
+from those states, so `summarize_main_question_ccs()` in
+`src/layer1_grouping.py` rebuilds it from any saved log. Settings for exactly
+this design:
+
+```python
+{
+    "APPLY_LAYER1_BASE_EXECUTION": True,
+    "TOP_N_CANDIDATES_RETRIEVAL": 2,       # R1, R2 (also the mirror evaluators)
+    "LAYER1_ZERO_SHOT_CANDIDATES_N": 5,    # zero-shot CCS over 5 attempts
+    "LAYER1_ONE_SHOT_CANDIDATES_N": 2,     # Q|R1 and Q|R2, once each
+    "APPLY_LAYER1_GROUPING": True,
+    "LAYER1_GROUP_SIZES": [2],
+    "LAYER1_GROUPING_TOP_N": 2,            # only the pair (R1, R2)
+    "LAYER1_GROUPING_PROMPT_TEMPLATE": "mirror_hypothesis_gen_multi_shot_v1",
+    "LAYER1_GROUPING_CCS_N": 5,            # two-shot CCS over 5 attempts
+}
+```
+
+Keep `LAYER1_GROUPING_CCS_N` equal to `LAYER1_ZERO_SHOT_CANDIDATES_N` so both
+CCS values share a denominator. With a larger `TOP_N_CANDIDATES_RETRIEVAL` the
+record still uses positions 0 and 1; the other samples only add candidates and
+evaluators. Turning `LAYER1_GROUPING_CCS_N` on changes the distributed
+manifest, so it needs a new run ID.
+
 Runtime data is written below the configured `local_data/` or Kaggle output
 directory; it is not source code and should not be edited by hand.
 

@@ -215,6 +215,125 @@ def _candidate_id(size: int, positions: Iterable[int]) -> str:
     return f"group_s{size}_p" + "-".join(str(position) for position in positions)
 
 
+# Layer 1's zero-shot candidates are sampled at this temperature
+# (src/layer1_base_execution.py); the groups' CCS attempts use it too by default,
+# so the zero-shot CCS and the few-shot CCS are measured the same way.
+ZERO_SHOT_TEMPERATURE = 0.7
+
+
+def grouping_ccs_attempts(config: Dict[str, Any]) -> int:
+    """``LAYER1_GROUPING_CCS_N``: extra solves per group for its CCS (None/0 = off)."""
+    value = config.get("LAYER1_GROUPING_CCS_N")
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or int(value) < 0:
+        raise ValueError(f"LAYER1_GROUPING_CCS_N must be None or an integer >= 0; got {value!r}.")
+    return int(value)
+
+
+def grouping_ccs_temperature(config: Dict[str, Any]) -> float:
+    """``LAYER1_GROUPING_CCS_TEMPERATURE`` (None = the zero-shot candidates' temperature)."""
+    value = config.get("LAYER1_GROUPING_CCS_TEMPERATURE")
+    return ZERO_SHOT_TEMPERATURE if value is None else float(value)
+
+
+def ccs_from_labels(labels: Iterable[Optional[Dict[str, Any]]], n_attempts: int) -> Dict[str, Any]:
+    """Correctness consistency score: correct attempts / attempts made.
+
+    An attempt that failed to generate or to be judged counts as wrong, as in
+    Layer 1's base CCS; ``n_judged`` says how many were actually judged.
+    """
+    labels = list(labels)
+    judged = [label for label in labels if label and label.get("evaluation_status") == "SUCCESS"]
+    correct = sum(1 for label in judged if label.get("is_correct") is True)
+    return {
+        "n_attempts": int(n_attempts),
+        "n_judged": len(judged),
+        "n_correct": correct,
+        "ccs": (correct / n_attempts) if n_attempts else None,
+    }
+
+
+def _label_for(labels: Dict[Any, Any], key: Any) -> Optional[Dict[str, Any]]:
+    # JSON turns Layer 1's integer candidate keys into strings.
+    if key in labels:
+        return labels[key]
+    return labels.get(str(key))
+
+
+def summarize_main_question_ccs(
+    layer1_state: Optional[Dict[str, Any]],
+    grouping_state: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """One question's dataset-construction record, built from the run-log states.
+
+    R1 and R2 are the two retrieved samples most similar to the main question
+    (retrieval positions 0 and 1). The record holds:
+
+    - ``zero_shot``: the main question's CCS without examples (Layer 1's
+      zero-shot candidates, one judged attempt each);
+    - ``one_shot_R1`` / ``one_shot_R2``: the main question solved once with R1
+      and once with R2 as the in-context example (Layer 1's one-shot candidates);
+    - ``two_shot_R1_R2``: the main question solved with R1 and R2 together — the
+      single candidate (``candidate_is_correct``) and, with
+      ``LAYER1_GROUPING_CCS_N``, its CCS over that many attempts.
+
+    Nothing is called here; a missing piece is reported as ``None``.
+    """
+    layer1_state = layer1_state or {}
+    grouping_state = grouping_state or {}
+    retrieved = layer1_state.get("retrieved_set") or grouping_state.get("retrieved_set") or []
+    summary: Dict[str, Any] = {"schema_version": 1}
+
+    for name, position in (("R1", 0), ("R2", 1)):
+        item = retrieved[position] if position < len(retrieved) else None
+        summary[name] = None if item is None else {
+            "retrieval_position": position,
+            "corpus_index": int(item["corpus_index"]),
+            "similarity_score": item.get("similarity_score"),
+        }
+
+    candidates = layer1_state.get("candidate_set") or {}
+    labels = layer1_state.get("ground_truth_labels") or {}
+    zs_ids = sorted(
+        (key for key in candidates if str(key).startswith("zs_")),
+        key=lambda key: int(str(key)[3:]),
+    )
+    summary["zero_shot"] = (
+        dict(ccs_from_labels((_label_for(labels, key) for key in zs_ids), len(zs_ids)),
+             candidate_ids=[str(key) for key in zs_ids])
+        if zs_ids else None
+    )
+
+    for name in ("R1", "R2"):
+        ref = summary[name]
+        candidate = None if ref is None else _label_for(candidates, ref["corpus_index"])
+        if candidate is None:
+            summary[f"one_shot_{name}"] = None
+            continue
+        label = _label_for(labels, ref["corpus_index"]) or {}
+        summary[f"one_shot_{name}"] = {
+            "candidate_id": str(ref["corpus_index"]),
+            "is_correct": label.get("is_correct"),
+            "evaluation_status": label.get("evaluation_status"),
+        }
+
+    pair_id = _candidate_id(2, (0, 1))
+    pair = (grouping_state.get("candidate_set") or {}).get(pair_id)
+    if pair is None:
+        summary["two_shot_R1_R2"] = None
+    else:
+        label = (grouping_state.get("ground_truth_labels") or {}).get(pair_id) or {}
+        summary["two_shot_R1_R2"] = {
+            "candidate_id": pair_id,
+            "candidate_is_correct": label.get("is_correct"),
+            "evaluation_status": label.get("evaluation_status"),
+            **((grouping_state.get("ccs") or {}).get(pair_id)
+               or {"n_attempts": 0, "n_judged": 0, "n_correct": 0, "ccs": None}),
+        }
+    return summary
+
+
 def run_layer1_grouping(
     target_query_index: int,
     target_query: str,
@@ -230,6 +349,8 @@ def run_layer1_grouping(
     logger = logging.getLogger(__name__)
     trace: List[Dict[str, Any]] = []
     mirror_evaluation = bool(config.get("LAYER1_GROUPING_MIRROR_EVALUATION", False))
+    ccs_n = grouping_ccs_attempts(config)
+    ccs_temperature = grouping_ccs_temperature(config)
     state: Dict[str, Any] = {
         "metadata": {
             "query_index": target_query_index,
@@ -269,6 +390,13 @@ def run_layer1_grouping(
     if mirror_evaluation:
         state["cross_evaluation_matrix"] = {}
         state["step_statuses"]["cross_evaluation"] = "PENDING"
+    if ccs_n:
+        # Only then, so a state without CCS attempts is unchanged.
+        state["metadata"]["config_snapshot"]["LAYER1_GROUPING_CCS_N"] = ccs_n
+        state["metadata"]["config_snapshot"]["LAYER1_GROUPING_CCS_TEMPERATURE"] = ccs_temperature
+        state["ccs_attempts"] = {}
+        state["ccs"] = {}
+        state["step_statuses"]["ccs_attempts"] = "PENDING"
 
     try:
         if retrieved_set is None:
@@ -402,7 +530,52 @@ def run_layer1_grouping(
                 )
                 state["step_statuses"]["cross_evaluation"] = "FAILURE"
 
-        def evaluation_task(candidate_id: str, candidate_text: str):
+        if ccs_n:
+            # The group's CCS on the main question: the same few-shot prompt
+            # solved LAYER1_GROUPING_CCS_N more times at the zero-shot
+            # candidates' temperature, each attempt judged against the ground
+            # truth below. The candidate above (and its mirror row) is unchanged.
+            def ccs_task(positions: Tuple[int, ...], attempt: int):
+                members = [active_retrieved_set[position] for position in positions]
+                member_indices = [member["corpus_index"] for member in members]
+                prompt = build_group_prompt(
+                    target_query, member_indices, exemplar_data, config
+                )
+                response = api_manager_solve.generate_content(
+                    prompt, model_name, temperature=ccs_temperature,
+                    avalai_role="final_solver",
+                )
+                candidate_id = _candidate_id(len(positions), positions)
+                trace_entry = create_trace_entry(
+                    "layer1_grouping",
+                    f"ccs_{candidate_id}_attempt_{attempt}",
+                    {"prompt": prompt, "member_indices": member_indices},
+                    response,
+                    {"model": model_name, "temperature": ccs_temperature},
+                )
+                return candidate_id, attempt, response, trace_entry
+
+            ccs_tasks = [
+                (lambda positions=positions, attempt=attempt: ccs_task(positions, attempt))
+                for positions in combinations
+                for attempt in range(ccs_n)
+            ]
+            for candidate_id in (_candidate_id(len(p), p) for p in combinations):
+                state["ccs_attempts"][candidate_id] = [None] * ccs_n
+            for candidate_id, attempt, response, trace_entry in run_parallel_api_calls(
+                ccs_tasks, config
+            ):
+                trace.append(trace_entry)
+                success = response.get("status") == "SUCCESS" and bool(response.get("text"))
+                state["ccs_attempts"][candidate_id][attempt] = {
+                    "attempt": attempt,
+                    "candidate_text": response.get("text") if success else None,
+                    "generation_status": "SUCCESS" if success else "FAILURE",
+                    "is_correct": None,
+                    "evaluation_status": "PENDING" if success else "EMPTY_CANDIDATE",
+                }
+
+        def evaluation_task(key: Any, candidate_text: str):
             result = evaluate_single_answer_with_llm(
                 model_answer=candidate_text,
                 ground_truth=ground_truth_answer,
@@ -410,15 +583,17 @@ def run_layer1_grouping(
                 config=config,
                 target_index=target_query_index,
             )
-            return candidate_id, result
+            return key, result
 
+        # One judging pool for the candidates and the CCS attempts:
+        # key ("candidate", id) or ("ccs", id, attempt).
         evaluation_tasks = []
         for candidate_id, candidate in state["candidate_set"].items():
             text = candidate.get("candidate_text")
             if text:
                 evaluation_tasks.append(
-                    lambda candidate_id=candidate_id, text=text: evaluation_task(
-                        candidate_id, text
+                    lambda key=("candidate", candidate_id), text=text: evaluation_task(
+                        key, text
                     )
                 )
             else:
@@ -426,14 +601,28 @@ def run_layer1_grouping(
                     "is_correct": None,
                     "evaluation_status": "EMPTY_CANDIDATE",
                 }
+        for candidate_id, attempts in state.get("ccs_attempts", {}).items():
+            for record in attempts:
+                if record and record["candidate_text"]:
+                    evaluation_tasks.append(
+                        lambda key=("ccs", candidate_id, record["attempt"]),
+                        text=record["candidate_text"]: evaluation_task(key, text)
+                    )
 
         successful_evaluations = 0
-        for candidate_id, result in run_parallel_api_calls(evaluation_tasks, config):
-            state["ground_truth_labels"][candidate_id] = {
+        successful_ccs_evaluations = 0
+        for key, result in run_parallel_api_calls(evaluation_tasks, config):
+            label = {
                 "is_correct": result.get("is_correct"),
                 "evaluation_status": result.get("status", "FAILURE"),
             }
-            successful_evaluations += int(result.get("status") == "SUCCESS")
+            ok = int(result.get("status") == "SUCCESS")
+            if key[0] == "candidate":
+                state["ground_truth_labels"][key[1]] = label
+                successful_evaluations += ok
+            else:
+                state["ccs_attempts"][key[1]][key[2]].update(label)
+                successful_ccs_evaluations += ok
 
         state["step_statuses"]["ground_truth_evaluation"] = (
             "SUCCESS"
@@ -442,6 +631,17 @@ def run_layer1_grouping(
             if successful_evaluations
             else "FAILURE"
         )
+        if ccs_n:
+            for candidate_id, attempts in state["ccs_attempts"].items():
+                state["ccs"][candidate_id] = ccs_from_labels(attempts, ccs_n)
+            expected_ccs = expected * ccs_n
+            state["step_statuses"]["ccs_attempts"] = (
+                "SUCCESS"
+                if successful_ccs_evaluations == expected_ccs
+                else "PARTIAL"
+                if successful_ccs_evaluations
+                else "FAILURE"
+            )
         statuses = state["step_statuses"].values()
         state["overall_status"] = (
             "SUCCESS"
@@ -460,6 +660,9 @@ def run_layer1_grouping(
 
 __all__ = [
     "build_group_prompt",
+    "ccs_from_labels",
+    "grouping_ccs_attempts",
+    "summarize_main_question_ccs",
     "enumerate_retrieval_groups",
     "normalize_group_sizes",
     "run_layer1_grouping",

@@ -36,6 +36,18 @@ def _get_model_name(api_manager: Any, config: Dict[str, Any]) -> str:
     """Helper to extract the correct solver model name based on the API manager."""
     return model_name_for(api_manager, config, "final_solver")
 
+def _ccs_summary(attempts: List[Dict[str, Any]], n_attempts: int) -> Dict[str, Any]:
+    """Correct attempts / attempts made; a failed generation or judgment counts as wrong."""
+    judged = [a for a in attempts if a.get("evaluation_status") == "SUCCESS"]
+    correct = sum(1 for a in judged if a.get("is_correct") is True)
+    return {
+        "n_attempts": int(n_attempts),
+        "n_judged": len(judged),
+        "n_correct": correct,
+        "ccs": (correct / n_attempts) if n_attempts else None,
+    }
+
+
 def process_single_question(
     target_query: str,
     ground_truth: str,
@@ -47,9 +59,18 @@ def process_single_question(
 ) -> Dict[str, Any]:
     """
     Executes Phase 1 and Phase 2 of the Merging dataset construction logic.
+
+    Every question's log keeps the whole record, accepted or not: R1 and R2
+    (the two most similar retrieved samples), every zero-shot ("base") and
+    two-shot (R1 + R2) CCS attempt with its judgment, and the main question
+    solved once with R1 and once with R2 (``q_r1`` / ``q_r2``, judged too).
+    ``main_question_ccs`` summarizes them in the same layout as Layer 1's
+    run-log field. Acceptance and the dataset entry are unchanged: accepted
+    when the two-shot CCS beats the base CCS (or is > 0 without the base
+    check); the label is the first correct two-shot answer.
     """
     model_name = _get_model_name(api_manager_solve, config)
-    
+
     # Load specific configs
     ccs_n = max(1, int(config.get("MERGING_DS_CCS_N", 5)))
     temperature = config.get("MERGING_DS_TEMPERATURE", 0.7)
@@ -60,6 +81,12 @@ def process_single_question(
         "target_query": target_query,
         "few_shot_ccs": 0.0,
         "base_ccs": 0.0,
+        "retrieved": [],
+        "base_ccs_attempts": [],
+        "few_shot_ccs_attempts": [],
+        "q_r1": None,
+        "q_r2": None,
+        "main_question_ccs": None,
         "dataset_entry": None,
         "error_info": None
     }
@@ -82,79 +109,130 @@ def process_single_question(
         return result_log
 
     idx_r1, idx_r2 = retrieval_res['retrieved_indices'][:2]
-    
+    scores = list(retrieval_res.get('retrieved_similarity_scores') or [])
+    result_log['retrieved'] = [
+        {
+            "name": name,
+            "retrieval_position": position,
+            "corpus_index": int(index),
+            "similarity_score": float(scores[position]) if position < len(scores) else None,
+            "question": exemplar_data['questions'][index],
+        }
+        for position, (name, index) in enumerate((("R1", idx_r1), ("R2", idx_r2)))
+    ]
+
     r1_text = EXEMPLAR_FORMAT.format(question=exemplar_data['questions'][idx_r1], solution=exemplar_data['solutions'][idx_r1])
     r2_text = EXEMPLAR_FORMAT.format(question=exemplar_data['questions'][idx_r2], solution=exemplar_data['solutions'][idx_r2])
 
     # =========================================================================
-    # PHASE 1: TARGET/LABEL GENERATION (Q_target) & ACCEPTANCE CHECK
+    # PHASE 1 + 2: every solve of the main question (independent calls)
     # =========================================================================
-    # 1A. Calculate Few-Shot CCS
+    # Two-shot CCS (R1 + R2) and base CCS: ccs_n attempts each. Q|R1 and Q|R2:
+    # one solve each. One shared task list keeps QUESTION_PARALLEL_MAX_WORKERS
+    # as the cap for the whole question rather than multiplying worker pools.
     prompt_target = create_final_reasoning_prompt(target_query, [r1_text, r2_text], config)
-    
     prompt_base = (
         create_final_reasoning_prompt_simple(target_query, config)
         if use_base_check
         else None
     )
+    prompt_r1 = create_final_reasoning_prompt(target_query, [r1_text], config)
+    prompt_r2 = create_final_reasoning_prompt(target_query, [r2_text], config)
 
-    def run_ccs_attempt(prompt: str, group: str, attempt_index: int) -> Dict[str, Any]:
-        """Run one independent generation/evaluation pair for a CCS group."""
+    def run_attempt(prompt: str, group: str, attempt_index: int) -> Dict[str, Any]:
+        """Run one independent generation/evaluation pair."""
         resp = api_manager_solve.generate_content(
             prompt, model_name, temperature, avalai_role="final_solver"
         )
-        is_correct = False
-        if resp.get('status') == 'SUCCESS':
-            eval_res = evaluate_single_answer_with_llm(
-                resp.get('text', ''), ground_truth, api_manager_eval, config
-            )
-            is_correct = bool(
-                eval_res.get('status') == 'SUCCESS' and eval_res.get('is_correct')
-            )
-        return {
+        generated = resp.get('status') == 'SUCCESS' and bool(resp.get('text'))
+        record = {
             "group": group,
             "attempt_index": attempt_index,
             "response": resp,
-            "is_correct": is_correct,
+            "text": resp.get('text') if generated else None,
+            "generation_status": "SUCCESS" if generated else "FAILURE",
+            "is_correct": None,
+            "evaluation_status": "EMPTY_CANDIDATE",
         }
+        if generated:
+            eval_res = evaluate_single_answer_with_llm(
+                resp.get('text', ''), ground_truth, api_manager_eval, config
+            )
+            record["evaluation_status"] = eval_res.get('status', 'FAILURE')
+            if record["evaluation_status"] == 'SUCCESS':
+                record["is_correct"] = bool(eval_res.get('is_correct'))
+        return record
 
-    # Few-shot and base CCS attempts are mutually independent. Running them in
-    # one shared task list keeps QUESTION_PARALLEL_MAX_WORKERS as the cap for
-    # the complete acceptance-check stage rather than multiplying worker pools.
-    ccs_tasks = [
-        lambda attempt_index=i: run_ccs_attempt(
-            prompt_target, "few_shot", attempt_index
-        )
+    tasks = [
+        lambda attempt_index=i: run_attempt(prompt_target, "few_shot", attempt_index)
         for i in range(ccs_n)
     ]
     if use_base_check:
-        ccs_tasks.extend(
-            lambda attempt_index=i: run_ccs_attempt(
-                prompt_base, "base", attempt_index
-            )
+        tasks.extend(
+            lambda attempt_index=i: run_attempt(prompt_base, "base", attempt_index)
             for i in range(ccs_n)
         )
+    tasks.append(lambda: run_attempt(prompt_r1, "q_r1", 0))
+    tasks.append(lambda: run_attempt(prompt_r2, "q_r2", 0))
 
-    ccs_results = run_parallel_api_calls(ccs_tasks, config)
-    few_shot_results = [
-        result for result in ccs_results if result["group"] == "few_shot"
-    ]
-    base_results = [result for result in ccs_results if result["group"] == "base"]
-    few_shot_correct_answers = [
-        result["response"].get("text", "")
-        for result in few_shot_results
-        if result["is_correct"]
-    ]
+    results = run_parallel_api_calls(tasks, config)
 
-    few_shot_ccs = len(few_shot_correct_answers) / ccs_n
+    def logged(record: Dict[str, Any]) -> Dict[str, Any]:
+        return {key: record[key] for key in (
+            "attempt_index", "text", "generation_status", "is_correct", "evaluation_status")}
+
+    few_shot_results = sorted(
+        (r for r in results if r["group"] == "few_shot"), key=lambda r: r["attempt_index"])
+    base_results = sorted(
+        (r for r in results if r["group"] == "base"), key=lambda r: r["attempt_index"])
+    q_r1 = next(r for r in results if r["group"] == "q_r1")
+    q_r2 = next(r for r in results if r["group"] == "q_r2")
+
+    result_log['few_shot_ccs_attempts'] = [logged(r) for r in few_shot_results]
+    result_log['base_ccs_attempts'] = [logged(r) for r in base_results]
+    result_log['q_r1'] = logged(q_r1)
+    result_log['q_r2'] = logged(q_r2)
+
+    few_shot_summary = _ccs_summary(few_shot_results, ccs_n)
+    few_shot_ccs = few_shot_summary["ccs"]
     result_log['few_shot_ccs'] = few_shot_ccs
 
-    # 1B. Calculate Base CCS (if required)
     base_ccs = 0.0
+    base_summary = None
     if use_base_check:
-        base_correct_count = sum(result["is_correct"] for result in base_results)
-        base_ccs = base_correct_count / ccs_n
+        base_summary = _ccs_summary(base_results, ccs_n)
+        base_ccs = base_summary["ccs"]
         result_log['base_ccs'] = base_ccs
+
+    def one_shot(record: Dict[str, Any], position: int) -> Dict[str, Any]:
+        return {
+            "corpus_index": result_log['retrieved'][position]["corpus_index"],
+            "is_correct": record["is_correct"],
+            "evaluation_status": record["evaluation_status"],
+        }
+
+    result_log['main_question_ccs'] = {
+        "schema_version": 1,
+        "R1": {k: result_log['retrieved'][0][k] for k in ("retrieval_position", "corpus_index", "similarity_score")},
+        "R2": {k: result_log['retrieved'][1][k] for k in ("retrieval_position", "corpus_index", "similarity_score")},
+        "zero_shot": base_summary,
+        "one_shot_R1": one_shot(q_r1, 0),
+        "one_shot_R2": one_shot(q_r2, 1),
+        "two_shot_R1_R2": few_shot_summary,
+    }
+
+    # An unjudged attempt would leave the record (and maybe the acceptance)
+    # incomplete; the question is retried rather than saved as done.
+    unfinished = [
+        r for r in results
+        if r["generation_status"] != "SUCCESS" or r["evaluation_status"] != "SUCCESS"
+    ]
+    if unfinished:
+        result_log['status'] = "FAILURE"
+        result_log['error_info'] = (
+            f"{len(unfinished)} of {len(results)} main-question solves were not generated or judged."
+        )
+        return result_log
 
     # 1C. Check Acceptance Criteria
     accepted = False
@@ -171,35 +249,11 @@ def process_single_question(
         return result_log
 
     # Pick the first correct answer as our label (Q_target)
-    label_target = few_shot_correct_answers[0]
+    label_target = next(r["text"] for r in few_shot_results if r["is_correct"])
 
-    # =========================================================================
-    # PHASE 2: INPUT CONTEXT GENERATION (Q_R1 and Q_R2)
-    # =========================================================================
-    # Q_R1 and Q_R2 have no dependency on each other, so use the same
-    # in-question parallel runner (which remains sequential when disabled).
-    prompt_r1 = create_final_reasoning_prompt(target_query, [r1_text], config)
-    prompt_r2 = create_final_reasoning_prompt(target_query, [r2_text], config)
-    resp_r1, resp_r2 = run_parallel_api_calls(
-        [
-            lambda: api_manager_solve.generate_content(
-                prompt_r1, model_name, temperature, avalai_role="final_solver"
-            ),
-            lambda: api_manager_solve.generate_content(
-                prompt_r2, model_name, temperature, avalai_role="final_solver"
-            ),
-        ],
-        config,
-    )
-
-    if resp_r1['status'] != 'SUCCESS' or resp_r2['status'] != 'SUCCESS':
-        result_log['status'] = "FAILURE"
-        result_log['error_info'] = "API generation failed during Phase 2 (Input Generation)."
-        return result_log
-
-    # We do NOT check correctness. We take them exactly as generated.
-    q_r1_solution = resp_r1['text']
-    q_r2_solution = resp_r2['text']
+    # We do NOT filter on Q_R1 / Q_R2 correctness. We take them exactly as generated.
+    q_r1_solution = q_r1['text']
+    q_r2_solution = q_r2['text']
 
     # =========================================================================
     # PHASE 3: DATASET ASSEMBLY

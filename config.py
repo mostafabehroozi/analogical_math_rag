@@ -517,6 +517,14 @@ CONFIG = {
     # True = cross-evaluate every group candidate like a Layer-1 candidate
     # (each retrieved sample as evaluator, MIRROR_N_OPTIMIZATION runs each).
     "LAYER1_GROUPING_MIRROR_EVALUATION": False,
+    # The CCS of each group on the main question: solve its few-shot prompt this
+    # many more times and judge every attempt against the ground truth
+    # (layer1_grouping_state["ccs_attempts"] / ["ccs"]). None = off. Use
+    # LAYER1_ZERO_SHOT_CANDIDATES_N so the zero-shot and two-shot CCS share a
+    # denominator. Costs (groups x N) solves + as many judgments per question.
+    "LAYER1_GROUPING_CCS_N": None,
+    # Temperature of those attempts. None = 0.7, the zero-shot candidates' temperature.
+    "LAYER1_GROUPING_CCS_TEMPERATURE": None,
     
     "APPLY_LAYER2_ANALYSIS": False,
     "LAYER2_CONFIG": {

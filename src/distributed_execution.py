@@ -58,6 +58,8 @@ INHERITED_NONE_SCIENTIFIC_CONFIG_KEYS = frozenset({
 # like the setting being absent, so manifests written before them still match.
 ABSENT_WHEN_EMPTY_CONFIG_KEYS = frozenset({
     "LAYER1_GROUPING_TOP_N",
+    "LAYER1_GROUPING_CCS_N",
+    "LAYER1_GROUPING_CCS_TEMPERATURE",
     "KAGGLE_REASONING_EFFORT_BY_MODEL",
 })
 # Target sampling and the duplicate guard (src/benchmark_data.py, src/duplicate_guard.py)
