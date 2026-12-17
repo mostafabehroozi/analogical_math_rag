@@ -495,6 +495,10 @@ CONFIG = {
     # attempts). False = make no Step C API calls and log every sample's base CCS
     # as 0/MIRROR_N_OPTIMIZATION (all attempts counted as wrong).
     "LAYER1_BASE_CCS_ENABLED": False,
+    # Step D (the candidate x retrieved-sample mirror matrix, MIRROR_N_OPTIMIZATION
+    # solves per cell). None = on (as always); False = skip it, no API calls, the
+    # state's cross_evaluation step is "SKIPPED" and its matrix empty.
+    "LAYER1_CROSS_EVALUATION_ENABLED": None,
 
     # Layer-1 grouping creates one few-shot candidate for every configured
     # combination of retrieved exemplars (sizes 2..K) and evaluates its

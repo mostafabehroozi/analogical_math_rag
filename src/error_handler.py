@@ -70,13 +70,19 @@ def _is_incomplete_layer1_state(layer1_state: Any) -> bool:
     step_statuses = layer1_state.get("step_statuses", {})
     steps_all_success = False
     if isinstance(step_statuses, dict) and step_statuses:
-        if any(str(step_status).upper() != "SUCCESS" for step_status in step_statuses.values()):
+        # SKIPPED = a step switched off by configuration (LAYER1_CROSS_EVALUATION_ENABLED=False).
+        if any(str(step_status).upper() not in ("SUCCESS", "SKIPPED") for step_status in step_statuses.values()):
             return True
         steps_all_success = True
 
+    skipped = {
+        name for name, step_status in (step_statuses.items() if isinstance(step_statuses, dict) else ())
+        if str(step_status).upper() == "SKIPPED"
+    }
     missing_layer2_fields = any(
         not _has_non_empty_value(layer1_state.get(field))
         for field in _LAYER1_REQUIRED_LAYER2_FIELDS
+        if not (field == "cross_evaluation_matrix" and "cross_evaluation" in skipped)
     )
     if missing_layer2_fields:
         return True

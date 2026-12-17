@@ -349,6 +349,39 @@ class MainQuestionCcsTests(unittest.TestCase):
                 saved["layer1_base_execution_state"], saved["layer1_grouping_state"]),
             json.loads(json.dumps(summary)))
 
+    def test_cross_evaluation_can_be_switched_off(self):
+        retrieval = {"status": "SUCCESS", "retrieved_indices": [4, 2],
+                     "retrieved_similarity_scores": [0.9, 0.8], "trace": []}
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                layer1_base_execution, "retrieve", return_value=retrieval):
+            run_config = config(
+                experiment_name="no_mirror", RESULTS_DIR=directory, LAYER1_CACHE_DIR=directory,
+                DISTRIBUTED_EXECUTION_ENABLED=False, TOP_N_CANDIDATES_RETRIEVAL=2,
+                APPLY_LAYER1_BASE_EXECUTION=True, LAYER1_ONLY_MODE=True,
+                LAYER1_ZERO_SHOT_CANDIDATES_N=3, LAYER1_ONE_SHOT_CANDIDATES_N=2,
+                LAYER1_CROSS_EVALUATION_ENABLED=False, APPLY_LAYER1_GROUPING=True,
+                LAYER1_GROUPING_TOP_N=2, LAYER1_GROUPING_MIRROR_EVALUATION=False,
+                LAYER1_GROUPING_CCS_N=3,
+            )
+            log = orchestration.run_pipeline_for_single_query(
+                hard_list_idx=0, target_query=TARGET, config=run_config, embedding_model=None,
+                exemplar_data=EXEMPLAR_DATA, api_managers={"openrouter": self.solver},
+                hard_solutions=["7"],
+            )
+        # 3 zero-shot + 2 one-shot + the pair + 3 CCS attempts; no mirror solve.
+        self.assertEqual(len(self.solver.calls), 9)
+        self.assertEqual(log["pipeline_status"], "SUCCESS")
+        state = log["layer1_base_execution_state"]
+        self.assertEqual(state["step_statuses"]["cross_evaluation"], "SKIPPED")
+        self.assertEqual(state["cross_evaluation_matrix"], {})
+        self.assertEqual(state["overall_status"], "SUCCESS")
+        self.assertFalse(error_handler._log_needs_generation_retry(log))
+        self.assertTrue(distributed_execution.layer1_state_complete(state))
+        self.assertFalse(state["metadata"]["config_snapshot"]["LAYER1_CROSS_EVALUATION_ENABLED"])
+        self.assertTrue(layer1_base_execution.cross_evaluation_enabled({}))
+        with self.assertRaises(ValueError):
+            layer1_base_execution.cross_evaluation_enabled({"LAYER1_CROSS_EVALUATION_ENABLED": "no"})
+
     def test_missing_pieces_are_none(self):
         summary = layer1_grouping.summarize_main_question_ccs(None, None)
         self.assertEqual(summary, {"schema_version": 1, "R1": None, "R2": None, "zero_shot": None,

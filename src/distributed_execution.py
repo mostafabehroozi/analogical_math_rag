@@ -59,6 +59,7 @@ INHERITED_NONE_SCIENTIFIC_CONFIG_KEYS = frozenset({
 ABSENT_WHEN_EMPTY_CONFIG_KEYS = frozenset({
     "LAYER1_GROUPING_TOP_N",
     "LAYER1_GROUPING_CCS_N",
+    "LAYER1_CROSS_EVALUATION_ENABLED",
     "LAYER1_GROUPING_CCS_TEMPERATURE",
     "KAGGLE_REASONING_EFFORT_BY_MODEL",
 })
@@ -925,7 +926,8 @@ def layer1_state_complete(state: Any) -> bool:
     statuses_complete = (
         isinstance(statuses, Mapping)
         and bool(statuses)
-        and all(str(value).upper() == "SUCCESS" for value in statuses.values())
+        # SKIPPED = a step switched off by configuration (LAYER1_CROSS_EVALUATION_ENABLED=False).
+        and all(str(value).upper() in ("SUCCESS", "SKIPPED") for value in statuses.values())
     )
     metadata = state.get("metadata")
     last_step_complete = isinstance(metadata, Mapping) and metadata.get("last_completed_step") == 4

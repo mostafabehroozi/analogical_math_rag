@@ -568,6 +568,16 @@ def _execute_baseline_calculation(
         return {"status": "FAILURE", "error": str(e), "intrinsic_baselines": {}}
 
 
+def cross_evaluation_enabled(config: Dict[str, Any]) -> bool:
+    """``LAYER1_CROSS_EVALUATION_ENABLED``: None (default) or True runs Step D; False skips it."""
+    value = config.get("LAYER1_CROSS_EVALUATION_ENABLED")
+    if value is None:
+        return True
+    if not isinstance(value, bool):
+        raise ValueError(f"LAYER1_CROSS_EVALUATION_ENABLED must be None, True or False; got {value!r}.")
+    return value
+
+
 # STEP D: CROSS-EVALUATION MATRIX
 def _execute_cross_evaluation(
     target_query: str,
@@ -798,6 +808,17 @@ def run_layer1_base_execution(
                 target_query_index,
             )
             cached_state = None
+        if (
+            cached_state
+            and cross_evaluation_enabled(config)
+            and cached_state.get("step_statuses", {}).get("cross_evaluation") == "SKIPPED"
+        ):
+            logger.warning(
+                "Ignoring Layer 1 cache for query #%s because its cross-evaluation was "
+                "skipped (LAYER1_CROSS_EVALUATION_ENABLED was False) and it is now on.",
+                target_query_index,
+            )
+            cached_state = None
         if cached_state:
             cached_corpus = cached_state.get("metadata", {}).get("config_snapshot", {}).get(
                 "EXEMPLAR_CORPUS_SIGNATURE") or LEGACY_CORPUS_SIGNATURE
@@ -831,6 +852,7 @@ def run_layer1_base_execution(
                 "LAYER1_ZERO_SHOT_CANDIDATES_N": config.get("LAYER1_ZERO_SHOT_CANDIDATES_N", 0),
                 "MIRROR_N_OPTIMIZATION": config.get("MIRROR_N_OPTIMIZATION"),
                 "LAYER1_BASE_CCS_ENABLED": bool(config.get("LAYER1_BASE_CCS_ENABLED", False)),
+                "LAYER1_CROSS_EVALUATION_ENABLED": cross_evaluation_enabled(config),
                 "EXEMPLAR_CORPUS_SIGNATURE": current_corpus,
             }
         },
@@ -919,10 +941,15 @@ def run_layer1_base_execution(
     start_time_de = time.time()
 
     print("\n[Step D] Cross-Evaluation...")
-    cross_eval_result = _execute_cross_evaluation(
-        target_query, candidates, retrieved_indices, exemplar_data,
-        api_manager_solve, api_manager_eval, config, trace_accumulator
-    )
+    if cross_evaluation_enabled(config):
+        cross_eval_result = _execute_cross_evaluation(
+            target_query, candidates, retrieved_indices, exemplar_data,
+            api_manager_solve, api_manager_eval, config, trace_accumulator
+        )
+    else:
+        # No mirror calls at all: the state records that Step D was skipped.
+        print("    -> Cross-evaluation disabled (LAYER1_CROSS_EVALUATION_ENABLED=False): no API calls.")
+        cross_eval_result = {"status": "SKIPPED", "cross_evaluation_matrix": {}}
 
     # Save Step D results
     layer1_state["step_statuses"]["cross_evaluation"] = cross_eval_result["status"]
@@ -942,7 +969,8 @@ def run_layer1_base_execution(
     print(f"  -> Steps D & E finished in {time.time() - start_time_de:.2f}s")
     
 # FINALIZE 
-    all_statuses = layer1_state["step_statuses"].values()
+    # A step switched off by configuration (SKIPPED) counts as done.
+    all_statuses = [s for s in layer1_state["step_statuses"].values() if s != "SKIPPED"]
     if all(s == "SUCCESS" for s in all_statuses):
         layer1_state["overall_status"] = "SUCCESS"
         layer1_state["metadata"]["last_completed_step"] = 4
