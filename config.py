@@ -203,6 +203,7 @@ CONFIG = {
     "API_BATCH_KAGGLE_N_JOBS": 5,           # Concurrent workers inside one Kaggle Benchmarks batch
     "API_KEY_ERROR_COOLDOWN_SECONDS": 20.0,  # [scoped]
     "API_REQUEST_TIMEOUT_SECONDS": 60.0,    # [scoped/provider] Per request (Kaggle proxy too); a Kaggle batch row gets at most twice this
+    "API_MAX_TIMEOUT_ATTEMPTS": None,       # [scoped] One call fails for good after this many timed-out attempts (None = only MAX_API_RETRIES caps it)
     # Error backoff is per provider: N consecutive errors from one provider
     # pause that provider's new calls only.
     "GLOBAL_CONSECUTIVE_ERROR_LIMIT": 1,            # [scoped/provider] N: Number of consecutive errors to trigger a pause (0 to disable)

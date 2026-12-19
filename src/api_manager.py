@@ -62,6 +62,10 @@ RETRYABLE_ERROR_TYPES = {
     "ProxyAuthenticationError", "ProxyPermissionDeniedError",
 }
 NON_RETRYABLE_ERROR_TYPES = {"AuthenticationError", "PermissionDeniedError", "PaymentRequired", "InvalidArgument", "InvalidModel", "Safety", "NoChoices", "ModelMismatch", "ProactiveRateLimit", "SessionDeadline", "BatchRefused"}
+# A call whose reply did not arrive in time. API_MAX_TIMEOUT_ATTEMPTS caps how
+# often one call may end this way: a prompt the model always answers at length
+# (at temperature 0 the same reply every time) times out on every retry.
+TIMEOUT_ERROR_TYPES = {"APITimeoutError", "TimeoutError", "ReadTimeout", "BatchTimeout", "DeadlineExceeded"}
 # Final failures that are the request's own outcome (a blocked or malformed
 # prompt, an empty reply): the pipeline stores them as the call's result and a
 # rerun would get them again, so they do not fail the question that made them.
@@ -514,6 +518,17 @@ def _max_attempts(config: Dict[str, Any], provider_name: Optional[str], model_na
     return max(1, int(scoped_value(config, "MAX_API_RETRIES", provider_name, model_name, 3)))
 
 
+def _max_timeout_attempts(config: Dict[str, Any], provider_name: Optional[str], model_name: Optional[str]) -> Optional[int]:
+    """API_MAX_TIMEOUT_ATTEMPTS: timed-out attempts after which one call fails for good (None or 0 = no cap).
+
+    On Kaggle on 2026-12-18 one temperature-0 prompt timed out 75 times in a
+    row (60 s each, 200 s apart) and held its batch, and so every save and
+    upload, for ten hours until the session ended.
+    """
+    value = scoped_value(config, "API_MAX_TIMEOUT_ATTEMPTS", provider_name, model_name, None)
+    return max(1, int(value)) if value else None
+
+
 def _retry_delay(config: Dict[str, Any], provider_name: Optional[str], model_name: Optional[str]) -> float:
     return max(0.0, float(scoped_value(config, "API_RETRY_DELAY_SECONDS", provider_name, model_name, 20.0)))
 
@@ -556,14 +571,16 @@ def _deadline_error() -> APIResponse:
 def execute_with_retry(config: Dict[str, Any], provider_name: str, model_name: str, prompt: str, api_call_func: Callable[[], APIResponse]) -> APIResponse:
     """Retry logic that times the execution, respects pauses, and prints clean logs.
 
-    MAX_API_RETRIES and API_RETRY_DELAY_SECONDS may be set per provider and
-    model (src/api_routing.py). Inside a provider pool's attempt the call is
+    MAX_API_RETRIES, API_RETRY_DELAY_SECONDS and API_MAX_TIMEOUT_ATTEMPTS may be
+    set per provider and model (src/api_routing.py). Inside a provider pool's attempt the call is
     made once and returned as it is: the pool retries it, on another
     endpoint when one is free, and records the final failure itself.
     """
     caller_loc = _get_api_caller_location()
     pool_attempt = _pool_attempt.get()
     max_attempts = 1 if pool_attempt else _max_attempts(config, provider_name, model_name)
+    max_timeouts = _max_timeout_attempts(config, provider_name, model_name)
+    timeouts = 0
     log_provider = f"{pool_label(pool_attempt.pool)} → {provider_name}" if pool_attempt else provider_name
     last_response: Optional[APIResponse] = None
 
@@ -628,6 +645,15 @@ def execute_with_retry(config: Dict[str, Any], provider_name: str, model_name: s
             return response
 
         retryable = _is_retryable(error_type, config)
+        if error_type in TIMEOUT_ERROR_TYPES:
+            timeouts += 1
+            if max_timeouts is not None and timeouts >= max_timeouts and attempt < max_attempts:
+                retryable = False
+                response["timeout_limit_reached"] = True
+                response["error_message"] = (
+                    f"{response.get('error_message') or error_type} "
+                    f"[gave up: {timeouts} timed-out attempts, API_MAX_TIMEOUT_ATTEMPTS={max_timeouts}]"
+                )
         if not retryable or attempt == max_attempts:
             response["retry_exhausted"] = attempt == max_attempts
             tprint(_final_failure_report(f"{provider_name} | {model_name}", caller_loc, attempt,

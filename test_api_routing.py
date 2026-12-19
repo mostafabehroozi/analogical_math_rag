@@ -115,6 +115,37 @@ def test_retry_settings_are_read_per_provider():
         assert len(calls) == expected
 
 
+TIMED_OUT = {"status": "ERROR", "text": None, "error_type": "APITimeoutError", "error_message": "Request timed out."}
+
+
+def test_a_call_that_keeps_timing_out_gives_up_at_the_timeout_cap():
+    """Kaggle 2026-12-18: one temperature-0 prompt timed out 75 times and held its batch for ten hours."""
+    config = {"ENABLE_API_RETRY": True, "MAX_API_RETRIES": 200, "API_RETRY_DELAY_SECONDS": 0.0,
+              "API_MAX_TIMEOUT_ATTEMPTS": {"default": None, "kaggle": 3}}
+    calls = []
+    with patch.object(api_manager, "record_api_failure") as recorded:
+        response = api_manager.execute_with_retry(config, "kaggle", "m", "p", lambda: calls.append(1) or dict(TIMED_OUT))
+    assert len(calls) == 3
+    assert response["timeout_limit_reached"] is True
+    assert "API_MAX_TIMEOUT_ATTEMPTS=3" in response["error_message"]
+    assert recorded.call_count == 1   # A final failure: the batch fails the question, a resume redoes it.
+    calls.clear()                     # Another provider keeps the plain retry budget.
+    config["MAX_API_RETRIES"] = 5
+    api_manager.execute_with_retry(config, "openrouter", "m", "p", lambda: calls.append(1) or dict(TIMED_OUT))
+    assert len(calls) == 5
+
+
+def test_the_timeout_cap_counts_only_timeouts():
+    config = {"ENABLE_API_RETRY": True, "MAX_API_RETRIES": 10, "API_RETRY_DELAY_SECONDS": 0.0,
+              "API_MAX_TIMEOUT_ATTEMPTS": 2}
+    replies = iter([dict(TIMED_OUT),
+                    {"status": "ERROR", "error_type": "APIConnectionError", "error_message": "down"},
+                    {"status": "SUCCESS", "text": "ok"}])
+    assert api_manager.execute_with_retry(config, "kaggle", "m", "p", lambda: next(replies))["text"] == "ok"
+    replies = iter([dict(TIMED_OUT), {"status": "SUCCESS", "text": "late"}])
+    assert api_manager.execute_with_retry(config, "kaggle", "m", "p", lambda: next(replies))["text"] == "late"
+
+
 # --- Provider pools --------------------------------------------------------
 
 class FakeManager(api_manager._ConfigBindable):
